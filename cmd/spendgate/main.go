@@ -68,9 +68,18 @@ func run(log *slog.Logger) error {
 		log.Warn("ADMIN_TOKEN not set: admin API and dashboard data are disabled")
 	}
 
+	handler := server.New(cfg, st, prices, log)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		handler.Close(ctx)
+	}()
+	if cfg.AlertWebhookURL != "" {
+		log.Info("budget alerts enabled", "thresholds_pct", cfg.AlertThresholds)
+	}
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           server.New(cfg, st, prices, log).Handler(),
+		Handler:           handler.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
