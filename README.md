@@ -1,0 +1,123 @@
+# spendgate
+
+**Per-key LLM spend budgets in front of your provider key.** One shared
+OpenAI/Anthropic key usually means one surprise bill and no way to say
+"CI evals get $50/month, the intern's agent gets $10, and nobody calls
+the expensive model." spendgate is a small Go proxy that sits between
+your clients and any OpenAI-compatible provider, issues its own API
+keys with hard monthly/daily budgets, rate limits and model allowlists,
+and records every request's cost in a ledger you can inspect.
+
+- OpenAI-compatible: point existing SDKs at spendgate, swap the key.
+- Hard budgets (monthly + optional daily, UTC) enforced *before* the
+  upstream call via in-flight reservations, so concurrent requests
+  cannot race past a cap.
+- Per-key requests/minute limits and model allowlists.
+- Streaming supported; usage is captured from the final SSE chunk
+  (spendgate injects `stream_options.include_usage` unless disabled).
+- Money is integer micro-USD end to end — no float drift.
+- Postgres ledger (or in-memory for a quick local try), embedded
+  dashboard, Prometheus metrics, structured JSON logs.
+- Single static binary / distroless Docker image. No retries on
+  completions: they are not idempotent and a retry could double-bill.
+
+## Quick start
+
+```bash
+export UPSTREAM_API_KEY=sk-...          # your provider key (never given to clients)
+export ADMIN_TOKEN=$(openssl rand -hex 24)
+docker compose up --build               # spendgate + Postgres on :8080
+```
+
+Or without Docker/Postgres (in-memory, data lost on restart):
+
+```bash
+UPSTREAM_API_KEY=sk-... ADMIN_TOKEN=dev go run ./cmd/spendgate
+```
+
+Create a budgeted key, then call it like OpenAI:
+
+```bash
+curl -s localhost:8080/admin/keys -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"name":"ci-evals","monthly_budget_usd":50,"daily_budget_usd":5,"rpm":60,
+       "allowed_models":["gpt-4o-mini"]}'
+# -> {"key":{...},"secret":"sg-...","note":"store this secret now; ..."}
+
+curl -s localhost:8080/v1/chat/completions -H "Authorization: Bearer sg-..." \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}'
+```
+
+Open `http://localhost:8080/` for the dashboard (enter the admin
+token): month/today spend, per-key budget bars, key creation/revocation
+and recent requests. It works on mobile.
+
+## How budget enforcement works
+
+Before proxying, spendgate estimates the request cost
+(~4 chars/token of input + `max_tokens`, or `RESERVE_OUTPUT_TOKENS`
+when unset) and reserves it against the key's remaining daily/monthly
+budget. If nothing remains, the client gets `402 budget_exceeded` and
+the upstream is never called. After the response, the reservation is
+released and the actual cost — from the provider's `usage` — is
+written to the ledger. A single request can settle slightly over its
+reservation (output longer than estimated); subsequent requests are
+then blocked until the period resets. Reservations are in-process, so
+strict enforcement assumes one replica; the ledger is shared via
+Postgres. See [docs/architecture.md](docs/architecture.md).
+
+Unpriced models cost $0 and are flagged `estimated` in the ledger —
+configure prices for every model you allow. Built-in prices cover a
+few common models and are a starting point, not a guarantee: verify
+against your provider.
+
+## Configuration
+
+| Env | Default | Meaning |
+|---|---|---|
+| `UPSTREAM_API_KEY` | — (required) | Provider key spendgate calls upstream with |
+| `ADMIN_TOKEN` | — | Enables `/admin/*` and dashboard data |
+| `UPSTREAM_BASE_URL` | `https://api.openai.com` | Any OpenAI-compatible base URL |
+| `DATABASE_URL` | — | Postgres DSN; unset = in-memory store |
+| `ADDR` / `PORT` | `:8080` | Listen address |
+| `SPENDGATE_KEYS` | — | Bootstrap keys `name:secret:monthlyUSD:rpm,...` (upserted at startup) |
+| `PRICING_FILE` / `PRICING_JSON` | — | `{"model":{"input_per_1m":x,"output_per_1m":y}}`, merged over defaults |
+| `MAX_BODY_BYTES` | `10485760` | Request/response body cap |
+| `UPSTREAM_TIMEOUT_SECONDS` | `120` | Upstream client timeout |
+| `INJECT_STREAM_USAGE` | `true` | Add `stream_options.include_usage` to streaming requests |
+| `RESERVE_OUTPUT_TOKENS` | `1024` | Output-token estimate when `max_tokens` is unset |
+
+## API
+
+Client (Bearer spendgate key): `POST /v1/chat/completions`,
+`GET /v1/models`. Errors use the OpenAI envelope with codes
+`budget_exceeded` (402), `rate_limited` (429, with `Retry-After`),
+`model_not_allowed` (403), `invalid_api_key` (401).
+
+Admin (Bearer `ADMIN_TOKEN`): `POST /admin/keys`, `GET /admin/keys`,
+`DELETE /admin/keys/{id}` (revoke), `GET /admin/usage?limit=100`,
+`GET /admin/summary`. Ops: `GET /healthz`, `GET /readyz`,
+`GET /metrics` (Prometheus; unauthenticated — keep it on a trusted
+network or behind your ingress).
+
+## Security notes
+
+Client secrets are stored only as SHA-256 hashes and shown once.
+spendgate itself does not terminate TLS: run it behind your ingress /
+reverse proxy, and do not expose `/metrics` or the dashboard publicly
+without that layer. The upstream key never leaves the server.
+
+## Development
+
+```bash
+go vet ./... && go test ./...
+# Postgres integration test:
+TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable go test ./...
+```
+
+## Roadmap
+
+Multi-replica reservations (Postgres advisory locks), Anthropic-native
+`/v1/messages`, budget alerts (webhook at 80%/100%), per-key
+max-tokens caps, usage export.
+
+MIT licensed. Built with AI assistance.

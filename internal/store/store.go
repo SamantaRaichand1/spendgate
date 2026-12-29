@@ -1,0 +1,201 @@
+// Package store persists API keys and the usage ledger.
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+)
+
+var ErrNotFound = errors.New("not found")
+
+// Key is a spendgate client API key. Only the SHA-256 hash of the secret
+// is stored; the plaintext is shown once at creation.
+type Key struct {
+	ID                 string    `json:"id"`
+	Name               string    `json:"name"`
+	Hash               string    `json:"-"`
+	Prefix             string    `json:"prefix"`
+	MonthlyBudgetMicro int64     `json:"monthly_budget_micro_usd"`
+	DailyBudgetMicro   int64     `json:"daily_budget_micro_usd"`
+	RPM                int       `json:"rpm"`
+	AllowedModels      []string  `json:"allowed_models,omitempty"`
+	Revoked            bool      `json:"revoked"`
+	CreatedAt          time.Time `json:"created_at"`
+}
+
+// Usage is one proxied request's ledger entry.
+type Usage struct {
+	ID               string    `json:"id"`
+	RequestID        string    `json:"request_id"`
+	KeyID            string    `json:"key_id"`
+	KeyName          string    `json:"key_name,omitempty"`
+	Model            string    `json:"model"`
+	PromptTokens     int64     `json:"prompt_tokens"`
+	CompletionTokens int64     `json:"completion_tokens"`
+	CostMicro        int64     `json:"cost_micro_usd"`
+	Estimated        bool      `json:"estimated"`
+	Status           int       `json:"status"`
+	LatencyMS        int64     `json:"latency_ms"`
+	CreatedAt        time.Time `json:"created_at"`
+}
+
+// Totals aggregates usage over a period.
+type Totals struct {
+	CostMicro        int64 `json:"cost_micro_usd"`
+	Requests         int64 `json:"requests"`
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+}
+
+type Store interface {
+	CreateKey(ctx context.Context, k Key) error
+	UpsertKeyByHash(ctx context.Context, k Key) error
+	GetKeyByHash(ctx context.Context, hash string) (Key, error)
+	ListKeys(ctx context.Context) ([]Key, error)
+	RevokeKey(ctx context.Context, id string) error
+	RecordUsage(ctx context.Context, u Usage) error
+	UsageForKey(ctx context.Context, keyID string, since time.Time) (Totals, error)
+	ListUsage(ctx context.Context, limit int) ([]Usage, error)
+	Ping(ctx context.Context) error
+	Close()
+}
+
+// HashSecret returns the stored form of a client secret.
+func HashSecret(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
+// NewSecret generates a client secret like sg-<48 hex chars>.
+func NewSecret() (string, error) {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return "sg-" + hex.EncodeToString(b), nil
+}
+
+// NewID generates a random prefixed id.
+func NewID(prefix string) string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		panic(fmt.Sprintf("crypto/rand: %v", err))
+	}
+	return prefix + hex.EncodeToString(b)
+}
+
+// Memory is an in-process Store for local development and tests. Data is
+// lost on restart; use Postgres (DATABASE_URL) for anything real.
+type Memory struct {
+	mu    sync.RWMutex
+	keys  map[string]Key // by id
+	byHsh map[string]string
+	usage []Usage
+}
+
+func NewMemory() *Memory {
+	return &Memory{keys: map[string]Key{}, byHsh: map[string]string{}}
+}
+
+func (m *Memory) CreateKey(_ context.Context, k Key) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, dup := m.byHsh[k.Hash]; dup {
+		return fmt.Errorf("key already exists")
+	}
+	m.keys[k.ID] = k
+	m.byHsh[k.Hash] = k.ID
+	return nil
+}
+
+func (m *Memory) UpsertKeyByHash(ctx context.Context, k Key) error {
+	m.mu.Lock()
+	if id, ok := m.byHsh[k.Hash]; ok {
+		existing := m.keys[id]
+		k.ID, k.CreatedAt, k.Revoked = existing.ID, existing.CreatedAt, existing.Revoked
+		m.keys[id] = k
+		m.mu.Unlock()
+		return nil
+	}
+	m.mu.Unlock()
+	return m.CreateKey(ctx, k)
+}
+
+func (m *Memory) GetKeyByHash(_ context.Context, hash string) (Key, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	id, ok := m.byHsh[hash]
+	if !ok {
+		return Key{}, ErrNotFound
+	}
+	return m.keys[id], nil
+}
+
+func (m *Memory) ListKeys(_ context.Context) ([]Key, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]Key, 0, len(m.keys))
+	for _, k := range m.keys {
+		out = append(out, k)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (m *Memory) RevokeKey(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.keys[id]
+	if !ok {
+		return ErrNotFound
+	}
+	k.Revoked = true
+	m.keys[id] = k
+	return nil
+}
+
+func (m *Memory) RecordUsage(_ context.Context, u Usage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.usage = append(m.usage, u)
+	return nil
+}
+
+func (m *Memory) UsageForKey(_ context.Context, keyID string, since time.Time) (Totals, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var t Totals
+	for _, u := range m.usage {
+		if u.KeyID == keyID && !u.CreatedAt.Before(since) {
+			t.CostMicro += u.CostMicro
+			t.Requests++
+			t.PromptTokens += u.PromptTokens
+			t.CompletionTokens += u.CompletionTokens
+		}
+	}
+	return t, nil
+}
+
+func (m *Memory) ListUsage(_ context.Context, limit int) ([]Usage, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]Usage, 0, limit)
+	for i := len(m.usage) - 1; i >= 0 && len(out) < limit; i-- {
+		u := m.usage[i]
+		if k, ok := m.keys[u.KeyID]; ok {
+			u.KeyName = k.Name
+		}
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+func (m *Memory) Ping(context.Context) error { return nil }
+func (m *Memory) Close()                     {}

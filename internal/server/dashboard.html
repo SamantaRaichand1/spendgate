@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>spendgate — LLM spend budgets</title>
+<style>
+  :root { color-scheme: light dark; --fg:#16181d; --bg:#f7f7f8; --card:#fff; --muted:#6b7280; --line:#e5e7eb; --accent:#0f766e; --bad:#b91c1c; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#e8eaed; --bg:#111318; --card:#1a1d24; --muted:#9aa3af; --line:#2a2e38; --accent:#2dd4bf; --bad:#f87171; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width: 960px; margin: 0 auto; padding: 20px 16px 48px; }
+  h1 { font-size: 22px; margin: 4px 0 2px; } h2 { font-size: 16px; margin: 28px 0 10px; }
+  .sub { color: var(--muted); margin: 0 0 16px; }
+  .cards { display:grid; grid-template-columns: repeat(auto-fit,minmax(160px,1fr)); gap:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; }
+  .card .n { font-size:24px; font-weight:700; } .card .l { color:var(--muted); font-size:13px; }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:12px; overflow:hidden; }
+  th, td { text-align:left; padding:9px 12px; border-bottom:1px solid var(--line); font-size:14px; word-break:break-word; }
+  th { color:var(--muted); font-weight:600; }
+  .bar { height:6px; background:var(--line); border-radius:3px; margin-top:5px; min-width:80px; }
+  .bar i { display:block; height:100%; background:var(--accent); border-radius:3px; }
+  .bar.over i { background:var(--bad); }
+  input, button { font:inherit; padding:9px 12px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--fg); }
+  button { background:var(--accent); color:#fff; border:none; cursor:pointer; font-weight:600; }
+  button.ghost { background:transparent; color:var(--bad); border:1px solid var(--line); padding:5px 10px; }
+  form { display:flex; flex-wrap:wrap; gap:8px; } form input { flex:1 1 140px; }
+  .err { color:var(--bad); } .muted { color:var(--muted); } .mono { font-family:ui-monospace,monospace; font-size:13px; }
+  #secret { white-space:pre-wrap; word-break:break-all; }
+  @media (max-width:640px){ th:nth-child(4),td:nth-child(4){display:none} }
+</style>
+</head>
+<body>
+<main>
+  <h1>spendgate</h1>
+  <p class="sub">Per-key LLM budgets in front of your provider key. Budgets reset monthly (UTC); daily caps are optional.</p>
+
+  <div id="auth">
+    <form id="auth-form">
+      <input id="token" type="password" placeholder="Admin token" autocomplete="current-password" required>
+      <button type="submit">Connect</button>
+    </form>
+    <p id="auth-err" class="err" role="alert"></p>
+  </div>
+
+  <div id="app" hidden>
+    <div class="cards">
+      <div class="card"><div class="n" id="month">$0</div><div class="l">spent this month</div></div>
+      <div class="card"><div class="n" id="today">$0</div><div class="l">spent today</div></div>
+      <div class="card"><div class="n" id="reqs">0</div><div class="l">requests this month</div></div>
+    </div>
+
+    <h2>API keys</h2>
+    <table><thead><tr><th>Key</th><th>Month</th><th>Today</th><th>Requests</th><th></th></tr></thead>
+    <tbody id="keys"></tbody></table>
+    <p id="keys-empty" class="muted" hidden>No keys yet — create one below.</p>
+
+    <h2>Create key</h2>
+    <form id="create-form">
+      <input id="k-name" placeholder="Name (e.g. ci-evals)" required>
+      <input id="k-monthly" type="number" min="0" step="0.01" placeholder="Monthly budget USD (0 = unlimited)">
+      <input id="k-daily" type="number" min="0" step="0.01" placeholder="Daily budget USD (optional)">
+      <input id="k-rpm" type="number" min="0" step="1" placeholder="Requests/min (optional)">
+      <input id="k-models" placeholder="Allowed models, comma-separated (optional)">
+      <button type="submit">Create</button>
+    </form>
+    <p id="secret" class="mono" role="status"></p>
+
+    <h2>Recent requests</h2>
+    <table><thead><tr><th>When</th><th>Key</th><th>Model</th><th>Tokens</th><th>Cost</th></tr></thead>
+    <tbody id="usage"></tbody></table>
+    <p id="usage-empty" class="muted" hidden>No requests recorded yet.</p>
+    <p><button class="ghost" id="refresh">Refresh</button>
+       <button class="ghost" id="disconnect">Disconnect</button></p>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const usd = n => "$" + Number(n || 0).toFixed(n >= 1 ? 2 : 4);
+let token = sessionStorage.getItem("spendgate_admin") || "";
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json", ...(opts.headers || {}) } });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body?.error?.message || ("HTTP " + r.status));
+  return body;
+}
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+
+async function load() {
+  const s = await api("/admin/summary");
+  $("month").textContent = usd(s.month_spent_usd);
+  $("today").textContent = usd(s.today_spent_usd);
+  $("reqs").textContent = s.requests_this_month;
+  $("keys-empty").hidden = s.keys.length > 0;
+  $("keys").innerHTML = s.keys.map(k => {
+    const budget = k.monthly_budget_micro_usd / 1e6;
+    const pct = budget > 0 ? Math.min(100, 100 * k.monthly_spent_usd / budget) : 0;
+    return `<tr><td><strong>${esc(k.name)}</strong><br><span class="muted mono">${esc(k.prefix)}…${k.revoked ? " · revoked" : ""}</span></td>
+      <td>${usd(k.monthly_spent_usd)}${budget > 0 ? " / " + usd(budget) : ""}${budget > 0 ? `<div class="bar ${pct >= 100 ? "over" : ""}"><i style="width:${pct}%"></i></div>` : ""}</td>
+      <td>${usd(k.daily_spent_usd)}</td><td>${k.requests_this_month}</td>
+      <td>${k.revoked ? "" : `<button class="ghost" data-revoke="${esc(k.id)}">Revoke</button>`}</td></tr>`;
+  }).join("");
+  document.querySelectorAll("[data-revoke]").forEach(b => b.onclick = async () => {
+    if (confirm("Revoke this key? Clients using it will stop working.")) { await api("/admin/keys/" + b.dataset.revoke, { method: "DELETE" }); load(); }
+  });
+  const u = await api("/admin/usage?limit=25");
+  $("usage-empty").hidden = u.usage.length > 0;
+  $("usage").innerHTML = u.usage.map(e => `<tr><td>${new Date(e.created_at).toLocaleString()}</td>
+    <td>${esc(e.key_name)}</td><td class="mono">${esc(e.model)}</td>
+    <td>${e.prompt_tokens} → ${e.completion_tokens}${e.estimated ? " (est.)" : ""}</td>
+    <td>${usd(e.cost_micro_usd / 1e6)}</td></tr>`).join("");
+}
+
+$("auth-form").onsubmit = async e => {
+  e.preventDefault();
+  token = $("token").value.trim();
+  try {
+    await load();
+    sessionStorage.setItem("spendgate_admin", token);
+    $("auth").hidden = true; $("app").hidden = false; $("auth-err").textContent = "";
+  } catch (err) { $("auth-err").textContent = err.message; }
+};
+$("create-form").onsubmit = async e => {
+  e.preventDefault();
+  const models = $("k-models").value.split(",").map(s => s.trim()).filter(Boolean);
+  try {
+    const r = await api("/admin/keys", { method: "POST", body: JSON.stringify({
+      name: $("k-name").value.trim(),
+      monthly_budget_usd: Number($("k-monthly").value || 0),
+      daily_budget_usd: Number($("k-daily").value || 0),
+      rpm: Number($("k-rpm").value || 0),
+      allowed_models: models }) });
+    $("secret").textContent = "New secret (shown once): " + r.secret;
+    e.target.reset(); load();
+  } catch (err) { $("secret").textContent = err.message; }
+};
+$("refresh").onclick = () => load().catch(err => alert(err.message));
+$("disconnect").onclick = () => { sessionStorage.removeItem("spendgate_admin"); location.reload(); };
+if (token) { $("token").value = token; $("auth-form").requestSubmit(); }
+</script>
+</body>
+</html>

@@ -1,0 +1,607 @@
+// Package server is spendgate's HTTP layer: the OpenAI-compatible
+// proxy, the admin API, and the embedded dashboard.
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/subtle"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/SamantaRaichand1/spendgate/internal/config"
+	"github.com/SamantaRaichand1/spendgate/internal/pricing"
+	"github.com/SamantaRaichand1/spendgate/internal/ratelimit"
+	"github.com/SamantaRaichand1/spendgate/internal/store"
+)
+
+//go:embed dashboard.html
+var dashboardHTML []byte
+
+type Server struct {
+	cfg     config.Config
+	store   store.Store
+	prices  *pricing.Table
+	limiter *ratelimit.Limiter
+	client  *http.Client
+	log     *slog.Logger
+	now     func() time.Time
+
+	// In-flight budget reservations per key id, in micro-USD. Strict
+	// enforcement is therefore single-replica; the ledger itself is
+	// shared via Postgres. See docs/architecture.md.
+	resMu    sync.Mutex
+	reserved map[string]int64
+}
+
+func New(cfg config.Config, st store.Store, prices *pricing.Table, log *slog.Logger) *Server {
+	return &Server{
+		cfg: cfg, store: st, prices: prices, log: log,
+		limiter:  ratelimit.New(),
+		client:   &http.Client{Timeout: cfg.UpstreamTimeout},
+		now:      time.Now,
+		reserved: map[string]int64{},
+	}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.dashboard)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /readyz", s.ready)
+	mux.HandleFunc("GET /metrics", s.metrics)
+	mux.HandleFunc("POST /v1/chat/completions", s.proxyChat)
+	mux.HandleFunc("GET /v1/models", s.models)
+	mux.HandleFunc("POST /admin/keys", s.admin(s.createKey))
+	mux.HandleFunc("GET /admin/keys", s.admin(s.listKeys))
+	mux.HandleFunc("DELETE /admin/keys/{id}", s.admin(s.revokeKey))
+	mux.HandleFunc("GET /admin/usage", s.admin(s.listUsage))
+	mux.HandleFunc("GET /admin/summary", s.admin(s.summary))
+	return s.withRequestID(mux)
+}
+
+func (s *Server) withRequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("X-Request-Id")
+		if id == "" {
+			id = store.NewID("req_")
+		}
+		w.Header().Set("X-Request-Id", id)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, id)))
+	})
+}
+
+type ctxKey struct{}
+
+func requestID(r *http.Request) string {
+	if v, ok := r.Context().Value(ctxKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// writeError emits the OpenAI-style error envelope clients already parse.
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]any{"error": map[string]any{
+		"message": msg, "type": "spendgate_error", "code": code,
+	}})
+}
+
+func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(dashboardHTML)
+}
+
+func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if err := s.store.Ping(ctx); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+// --- client auth ---
+
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (store.Key, bool) {
+	secret := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if secret == "" || secret == r.Header.Get("Authorization") {
+		writeError(w, http.StatusUnauthorized, "missing_api_key", "missing Bearer API key")
+		return store.Key{}, false
+	}
+	key, err := s.store.GetKeyByHash(r.Context(), store.HashSecret(secret))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusUnauthorized, "invalid_api_key", "invalid API key")
+		return store.Key{}, false
+	}
+	if err != nil {
+		s.log.Error("auth lookup", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		return store.Key{}, false
+	}
+	if key.Revoked {
+		writeError(w, http.StatusUnauthorized, "key_revoked", "API key revoked")
+		return store.Key{}, false
+	}
+	return key, true
+}
+
+func (s *Server) models(w http.ResponseWriter, r *http.Request) {
+	key, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	names := s.prices.Models()
+	if len(key.AllowedModels) > 0 {
+		names = key.AllowedModels
+	}
+	data := make([]map[string]any, 0, len(names))
+	for _, n := range names {
+		data = append(data, map[string]any{"id": n, "object": "model", "owned_by": "spendgate"})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
+}
+
+// --- budgets ---
+
+func monthStart(t time.Time) time.Time {
+	t = t.UTC()
+	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
+}
+
+func dayStart(t time.Time) time.Time {
+	t = t.UTC()
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+}
+
+// reserve checks daily/monthly budgets and holds an estimate against
+// them until settle. Returns the reserved amount and whether the
+// request may proceed.
+func (s *Server) reserve(ctx context.Context, key store.Key, estimateMicro int64) (int64, error) {
+	// Hold resMu across the usage query so two concurrent requests
+	// cannot both pass against the same remaining budget.
+	s.resMu.Lock()
+	defer s.resMu.Unlock()
+	now := s.now()
+	var remaining *int64 // nil = unlimited
+	for _, period := range []struct {
+		budget int64
+		since  time.Time
+	}{
+		{key.MonthlyBudgetMicro, monthStart(now)},
+		{key.DailyBudgetMicro, dayStart(now)},
+	} {
+		if period.budget <= 0 {
+			continue
+		}
+		totals, err := s.store.UsageForKey(ctx, key.ID, period.since)
+		if err != nil {
+			return 0, err
+		}
+		left := period.budget - totals.CostMicro - s.reserved[key.ID]
+		if remaining == nil || left < *remaining {
+			v := left
+			remaining = &v
+		}
+	}
+	if remaining != nil && *remaining <= 0 {
+		return 0, errBudgetExceeded
+	}
+	if remaining != nil && estimateMicro > *remaining {
+		estimateMicro = *remaining
+	}
+	if estimateMicro < 0 {
+		estimateMicro = 0
+	}
+	s.reserved[key.ID] += estimateMicro
+	return estimateMicro, nil
+}
+
+var errBudgetExceeded = errors.New("budget exceeded")
+
+func (s *Server) settle(keyID string, reservedMicro int64) {
+	s.resMu.Lock()
+	defer s.resMu.Unlock()
+	s.reserved[keyID] -= reservedMicro
+	if s.reserved[keyID] <= 0 {
+		delete(s.reserved, keyID)
+	}
+}
+
+// --- proxy ---
+
+type chatRequest struct {
+	Model     string          `json:"model"`
+	Stream    bool            `json:"stream"`
+	MaxTokens *int64          `json:"max_tokens"`
+	Messages  json.RawMessage `json:"messages"`
+}
+
+type usage struct {
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+}
+
+func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
+	start := s.now()
+	key, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if allowed, retry := s.limiter.Allow(key.ID, key.RPM); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+		writeError(w, http.StatusTooManyRequests, "rate_limited",
+			fmt.Sprintf("rate limit exceeded for key %q", key.Name))
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes))
+	if err != nil {
+		writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body too large")
+		return
+	}
+	var req chatRequest
+	if err := json.Unmarshal(body, &req); err != nil || req.Model == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "body must be JSON with a model")
+		return
+	}
+	if len(key.AllowedModels) > 0 && !modelAllowed(key.AllowedModels, req.Model) {
+		writeError(w, http.StatusForbidden, "model_not_allowed",
+			fmt.Sprintf("model %q is not allowed for key %q", req.Model, key.Name))
+		return
+	}
+
+	// Reserve an estimate: ~4 chars/token of request body plus the
+	// requested (or default) output cap, priced at the model's rates.
+	outTokens := s.cfg.ReserveOutputTokens
+	if req.MaxTokens != nil && *req.MaxTokens > 0 {
+		outTokens = *req.MaxTokens
+	}
+	estimate, priced := s.prices.CostMicro(req.Model, int64(len(body))/4+1, outTokens)
+	reserved, err := s.reserve(r.Context(), key, estimate)
+	if errors.Is(err, errBudgetExceeded) {
+		writeError(w, http.StatusPaymentRequired, "budget_exceeded",
+			fmt.Sprintf("budget exceeded for key %q", key.Name))
+		return
+	}
+	if err != nil {
+		s.log.Error("reserve", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	defer s.settle(key.ID, reserved)
+
+	upBody := body
+	if req.Stream && s.cfg.InjectStreamUsage {
+		upBody = injectStreamUsage(body)
+	}
+	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
+		s.cfg.UpstreamBaseURL+"/v1/chat/completions", bytes.NewReader(upBody))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	upReq.Header.Set("Content-Type", "application/json")
+	upReq.Header.Set("Authorization", "Bearer "+s.cfg.UpstreamAPIKey)
+	// No retries: chat completions are not idempotent and a retry could
+	// double-bill the upstream account.
+	resp, err := s.client.Do(upReq)
+	if err != nil {
+		s.record(r, key, req.Model, usage{}, 0, true, http.StatusBadGateway, start)
+		writeError(w, http.StatusBadGateway, "upstream_unavailable", "upstream request failed")
+		return
+	}
+	defer resp.Body.Close()
+
+	if req.Stream && resp.StatusCode == http.StatusOK {
+		u, estimated := s.streamThrough(w, resp)
+		cost, costPriced := s.prices.CostMicro(req.Model, u.PromptTokens, u.CompletionTokens)
+		s.record(r, key, req.Model, u, cost, estimated || !costPriced || !priced, resp.StatusCode, start)
+		return
+	}
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBodyBytes))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "upstream_unavailable", "reading upstream response failed")
+		return
+	}
+	var parsed struct {
+		Model string `json:"model"`
+		Usage *usage `json:"usage"`
+	}
+	_ = json.Unmarshal(respBody, &parsed)
+	u := usage{}
+	estimated := true
+	if parsed.Usage != nil {
+		u, estimated = *parsed.Usage, false
+	}
+	model := req.Model
+	if parsed.Model != "" {
+		model = parsed.Model
+	}
+	cost, costPriced := s.prices.CostMicro(model, u.PromptTokens, u.CompletionTokens)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		s.record(r, key, model, u, cost, estimated || !costPriced, resp.StatusCode, start)
+	} else {
+		s.record(r, key, model, usage{}, 0, true, resp.StatusCode, start)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.Header().Set("X-Spendgate-Cost-Usd", strconv.FormatFloat(pricing.MicroToUSD(cost), 'f', 6, 64))
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(respBody)
+}
+
+// streamThrough copies SSE to the client, flushing per line, and
+// extracts usage from the final chunk. Without a usage chunk it
+// estimates completion tokens from streamed content length.
+func (s *Server) streamThrough(w http.ResponseWriter, resp *http.Response) (usage, bool) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(resp.StatusCode)
+	flusher, _ := w.(http.Flusher)
+	var u usage
+	estimated := true
+	var contentChars int64
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64<<10), 4<<20)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		_, _ = w.Write(line)
+		_, _ = w.Write([]byte("\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		data, ok := strings.CutPrefix(string(line), "data: ")
+		if !ok || data == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Usage   *usage `json:"usage"`
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal([]byte(data), &chunk) != nil {
+			continue
+		}
+		if chunk.Usage != nil {
+			u, estimated = *chunk.Usage, false
+		}
+		for _, c := range chunk.Choices {
+			contentChars += int64(len(c.Delta.Content))
+		}
+	}
+	if estimated && contentChars > 0 {
+		u.CompletionTokens = contentChars/4 + 1
+	}
+	return u, estimated
+}
+
+func injectStreamUsage(body []byte) []byte {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(body, &m) != nil {
+		return body
+	}
+	if _, exists := m["stream_options"]; exists {
+		return body
+	}
+	m["stream_options"] = json.RawMessage(`{"include_usage":true}`)
+	out, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+func modelAllowed(allowed []string, model string) bool {
+	for _, a := range allowed {
+		if strings.EqualFold(a, model) || strings.HasPrefix(strings.ToLower(model), strings.ToLower(a)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) record(r *http.Request, key store.Key, model string, u usage,
+	costMicro int64, estimated bool, status int, start time.Time) {
+	entry := store.Usage{
+		ID: store.NewID("use_"), RequestID: requestID(r), KeyID: key.ID,
+		Model: model, PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens,
+		CostMicro: costMicro, Estimated: estimated, Status: status,
+		LatencyMS: s.now().Sub(start).Milliseconds(), CreatedAt: s.now(),
+	}
+	// Ledger writes must not fail the client request, but must be loud.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.store.RecordUsage(ctx, entry); err != nil {
+		s.log.Error("record usage", "err", err, "request_id", entry.RequestID)
+	}
+}
+
+// --- admin ---
+
+func (s *Server) admin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.AdminToken == "" {
+			writeError(w, http.StatusServiceUnavailable, "admin_disabled",
+				"ADMIN_TOKEN is not configured")
+			return
+		}
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.AdminToken)) != 1 {
+			writeError(w, http.StatusUnauthorized, "invalid_admin_token", "invalid admin token")
+			return
+		}
+		next(w, r)
+	}
+}
+
+type createKeyRequest struct {
+	Name             string   `json:"name"`
+	MonthlyBudgetUSD float64  `json:"monthly_budget_usd"`
+	DailyBudgetUSD   float64  `json:"daily_budget_usd"`
+	RPM              int      `json:"rpm"`
+	AllowedModels    []string `json:"allowed_models"`
+}
+
+func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
+	var req createKeyRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil ||
+		strings.TrimSpace(req.Name) == "" || req.MonthlyBudgetUSD < 0 || req.DailyBudgetUSD < 0 || req.RPM < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request",
+			"name is required; budgets and rpm must be non-negative")
+		return
+	}
+	secret, err := store.NewSecret()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	key := store.Key{
+		ID: store.NewID("key_"), Name: req.Name, Hash: store.HashSecret(secret),
+		Prefix: secret[:10], MonthlyBudgetMicro: pricing.USDToMicro(req.MonthlyBudgetUSD),
+		DailyBudgetMicro: pricing.USDToMicro(req.DailyBudgetUSD), RPM: req.RPM,
+		AllowedModels: req.AllowedModels, CreatedAt: s.now(),
+	}
+	if err := s.store.CreateKey(r.Context(), key); err != nil {
+		s.log.Error("create key", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"key": key, "secret": secret,
+		"note": "store this secret now; it is not shown again",
+	})
+}
+
+type keyView struct {
+	store.Key
+	MonthlySpentUSD float64 `json:"monthly_spent_usd"`
+	DailySpentUSD   float64 `json:"daily_spent_usd"`
+	RequestsMonth   int64   `json:"requests_this_month"`
+}
+
+func (s *Server) keyViews(ctx context.Context) ([]keyView, error) {
+	keys, err := s.store.ListKeys(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	out := make([]keyView, 0, len(keys))
+	for _, k := range keys {
+		month, err := s.store.UsageForKey(ctx, k.ID, monthStart(now))
+		if err != nil {
+			return nil, err
+		}
+		day, err := s.store.UsageForKey(ctx, k.ID, dayStart(now))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, keyView{Key: k,
+			MonthlySpentUSD: pricing.MicroToUSD(month.CostMicro),
+			DailySpentUSD:   pricing.MicroToUSD(day.CostMicro),
+			RequestsMonth:   month.Requests})
+	}
+	return out, nil
+}
+
+func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
+	views, err := s.keyViews(r.Context())
+	if err != nil {
+		s.log.Error("list keys", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": views})
+}
+
+func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request) {
+	err := s.store.RevokeKey(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "key not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+}
+
+func (s *Server) listUsage(w http.ResponseWriter, r *http.Request) {
+	limit := 100
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 1000 {
+			limit = n
+		}
+	}
+	entries, err := s.store.ListUsage(r.Context(), limit)
+	if err != nil {
+		s.log.Error("list usage", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	if entries == nil {
+		entries = []store.Usage{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"usage": entries})
+}
+
+func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
+	views, err := s.keyViews(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	var monthUSD, dayUSD float64
+	var requests int64
+	for _, v := range views {
+		monthUSD += v.MonthlySpentUSD
+		dayUSD += v.DailySpentUSD
+		requests += v.RequestsMonth
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"month_spent_usd": monthUSD, "today_spent_usd": dayUSD,
+		"requests_this_month": requests, "keys": views,
+		"priced_models": s.prices.Models(),
+	})
+}
+
+func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
+	// Unauthenticated by design for Prometheus scraping inside a trusted
+	// network; do not expose spendgate publicly without a fronting proxy.
+	views, err := s.keyViews(r.Context())
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	fmt.Fprintln(w, "# HELP spendgate_month_spent_usd Month-to-date spend per key (USD)")
+	fmt.Fprintln(w, "# TYPE spendgate_month_spent_usd gauge")
+	for _, v := range views {
+		fmt.Fprintf(w, "spendgate_month_spent_usd{key=%q} %f\n", v.Name, v.MonthlySpentUSD)
+		fmt.Fprintf(w, "spendgate_requests_month{key=%q} %d\n", v.Name, v.RequestsMonth)
+	}
+}

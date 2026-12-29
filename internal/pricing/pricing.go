@@ -1,0 +1,121 @@
+// Package pricing converts token usage to money.
+//
+// All money inside spendgate is int64 micro-USD (1 USD = 1_000_000), so
+// budget arithmetic never accumulates float error. A price quoted as
+// USD per 1M tokens is numerically equal to micro-USD per token, which
+// keeps the conversion exact up to a single rounding step.
+package pricing
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"sort"
+	"strings"
+)
+
+// ModelPrice is the USD price per 1M input / output tokens.
+type ModelPrice struct {
+	InputPer1M  float64 `json:"input_per_1m"`
+	OutputPer1M float64 `json:"output_per_1m"`
+}
+
+// Table maps model names to prices. Lookup is exact first, then the
+// longest configured prefix, so dated snapshots (gpt-4o-2024-08-06)
+// inherit the base model's price.
+type Table struct {
+	models map[string]ModelPrice
+}
+
+func New(models map[string]ModelPrice) *Table {
+	m := make(map[string]ModelPrice, len(models))
+	for k, v := range models {
+		m[strings.ToLower(k)] = v
+	}
+	return &Table{models: m}
+}
+
+// Default returns built-in prices for common models. Prices change;
+// operators should override with PRICING_FILE / PRICING_JSON and verify
+// against their provider's current price list.
+func Default() *Table {
+	return New(map[string]ModelPrice{
+		"gpt-4o":           {InputPer1M: 2.50, OutputPer1M: 10.00},
+		"gpt-4o-mini":      {InputPer1M: 0.15, OutputPer1M: 0.60},
+		"gpt-4.1":          {InputPer1M: 2.00, OutputPer1M: 8.00},
+		"gpt-4.1-mini":     {InputPer1M: 0.40, OutputPer1M: 1.60},
+		"gpt-4.1-nano":     {InputPer1M: 0.10, OutputPer1M: 0.40},
+		"o4-mini":          {InputPer1M: 1.10, OutputPer1M: 4.40},
+		"claude-sonnet-4":  {InputPer1M: 3.00, OutputPer1M: 15.00},
+		"claude-haiku-3-5": {InputPer1M: 0.80, OutputPer1M: 4.00},
+	})
+}
+
+// LoadFile reads {"model": {"input_per_1m": x, "output_per_1m": y}} JSON
+// and merges it over the defaults.
+func (t *Table) LoadFile(path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return t.LoadJSON(b)
+}
+
+func (t *Table) LoadJSON(b []byte) error {
+	var m map[string]ModelPrice
+	if err := json.Unmarshal(b, &m); err != nil {
+		return fmt.Errorf("parse pricing: %w", err)
+	}
+	for k, v := range m {
+		if v.InputPer1M < 0 || v.OutputPer1M < 0 {
+			return fmt.Errorf("pricing for %q must not be negative", k)
+		}
+		t.models[strings.ToLower(k)] = v
+	}
+	return nil
+}
+
+func (t *Table) Lookup(model string) (ModelPrice, bool) {
+	m := strings.ToLower(model)
+	if p, ok := t.models[m]; ok {
+		return p, true
+	}
+	best := ""
+	for k := range t.models {
+		if strings.HasPrefix(m, k) && len(k) > len(best) {
+			best = k
+		}
+	}
+	if best == "" {
+		return ModelPrice{}, false
+	}
+	return t.models[best], true
+}
+
+// CostMicro returns the cost in micro-USD. ok=false means the model is
+// unpriced; cost is then 0 and callers must flag the entry estimated.
+func (t *Table) CostMicro(model string, promptTokens, completionTokens int64) (int64, bool) {
+	p, ok := t.Lookup(model)
+	if !ok {
+		return 0, false
+	}
+	return int64(math.Round(float64(promptTokens)*p.InputPer1M +
+		float64(completionTokens)*p.OutputPer1M)), true
+}
+
+// Models lists configured model names, sorted.
+func (t *Table) Models() []string {
+	out := make([]string, 0, len(t.models))
+	for k := range t.models {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// USDToMicro converts a USD amount (config/admin input) to micro-USD.
+func USDToMicro(usd float64) int64 { return int64(math.Round(usd * 1_000_000)) }
+
+// MicroToUSD converts micro-USD back for display/API output.
+func MicroToUSD(micro int64) float64 { return float64(micro) / 1_000_000 }

@@ -1,0 +1,25 @@
+services:
+  spendgate:
+    build: .
+    ports: ["8080:8080"]
+    environment:
+      UPSTREAM_API_KEY: ${UPSTREAM_API_KEY:?set UPSTREAM_API_KEY}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN}
+      DATABASE_URL: postgres://spendgate:spendgate@db:5432/spendgate?sslmode=disable
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: spendgate
+      POSTGRES_PASSWORD: spendgate
+      POSTGRES_DB: spendgate
+    volumes: ["spendgate-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spendgate"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+volumes:
+  spendgate-data:
