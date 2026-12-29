@@ -54,6 +54,16 @@ type Totals struct {
 	CompletionTokens int64 `json:"completion_tokens"`
 }
 
+// UsageFilter selects ledger entries for export. Zero Since/Until mean
+// unbounded; Until is exclusive. Results are chronological (oldest
+// first), capped at Limit entries.
+type UsageFilter struct {
+	KeyID string
+	Since time.Time
+	Until time.Time
+	Limit int
+}
+
 type Store interface {
 	CreateKey(ctx context.Context, k Key) error
 	UpsertKeyByHash(ctx context.Context, k Key) error
@@ -63,6 +73,7 @@ type Store interface {
 	RecordUsage(ctx context.Context, u Usage) error
 	UsageForKey(ctx context.Context, keyID string, since time.Time) (Totals, error)
 	ListUsage(ctx context.Context, limit int) ([]Usage, error)
+	UsageInRange(ctx context.Context, f UsageFilter) ([]Usage, error)
 	Ping(ctx context.Context) error
 	Close()
 }
@@ -193,6 +204,31 @@ func (m *Memory) ListUsage(_ context.Context, limit int) ([]Usage, error) {
 			u.KeyName = k.Name
 		}
 		out = append(out, u)
+	}
+	return out, nil
+}
+
+func (m *Memory) UsageInRange(_ context.Context, f UsageFilter) ([]Usage, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := []Usage{}
+	for _, u := range m.usage { // append order is chronological
+		if f.KeyID != "" && u.KeyID != f.KeyID {
+			continue
+		}
+		if !f.Since.IsZero() && u.CreatedAt.Before(f.Since) {
+			continue
+		}
+		if !f.Until.IsZero() && !u.CreatedAt.Before(f.Until) {
+			continue
+		}
+		if k, ok := m.keys[u.KeyID]; ok {
+			u.KeyName = k.Name
+		}
+		out = append(out, u)
+		if f.Limit > 0 && len(out) >= f.Limit {
+			break
+		}
 	}
 	return out, nil
 }

@@ -25,6 +25,9 @@ and records every request's cost in a ledger you can inspect.
   secret, delivered async with retries — never blocking a request.
 - Postgres ledger (or in-memory for a quick local try), embedded
   dashboard, Prometheus metrics, structured JSON logs.
+- Usage export for billing reconciliation: `GET /admin/usage/export`
+  as CSV or JSON, filterable by date range and key, with explicit
+  truncation signalling — never a silently partial file.
 - Single static binary / distroless Docker image. No retries on
   completions: they are not idempotent and a retry could double-bill.
 
@@ -122,7 +125,11 @@ returns 503.
 
 Admin (Bearer `ADMIN_TOKEN`): `POST /admin/keys`, `GET /admin/keys`,
 `DELETE /admin/keys/{id}` (revoke), `GET /admin/usage?limit=100`,
-`GET /admin/summary`. Ops: `GET /healthz`, `GET /readyz`,
+`GET /admin/summary`, `GET /admin/usage/export?format=csv|json&since=YYYY-MM-DD&until=YYYY-MM-DD&key_id=…&limit=10000`
+(chronological; date-only `until` includes that whole UTC day;
+`X-Spendgate-Truncated: true` when more rows match than `limit`,
+max 100000; CSV cells are formula-injection-safe and carry both
+`cost_micro_usd` and exact decimal `cost_usd`). Ops: `GET /healthz`, `GET /readyz`,
 `GET /metrics` (Prometheus; unauthenticated — keep it on a trusted
 network or behind your ingress).
 
@@ -164,6 +171,6 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=d
 ## Roadmap
 
 Multi-replica reservations (Postgres advisory locks), per-key
-max-tokens caps, usage export.
+max-tokens caps.
 
 MIT licensed. Built with AI assistance.

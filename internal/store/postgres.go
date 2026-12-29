@@ -176,5 +176,47 @@ func (p *Postgres) ListUsage(ctx context.Context, limit int) ([]Usage, error) {
 	return out, rows.Err()
 }
 
+func (p *Postgres) UsageInRange(ctx context.Context, f UsageFilter) ([]Usage, error) {
+	q := `SELECT u.id, u.request_id, u.key_id, k.name,
+		u.model, u.prompt_tokens, u.completion_tokens, u.cost_micro, u.estimated,
+		u.status, u.latency_ms, u.created_at
+		FROM spendgate_usage u JOIN spendgate_keys k ON k.id = u.key_id WHERE TRUE`
+	var args []any
+	add := func(cond string, v any) {
+		args = append(args, v)
+		q += fmt.Sprintf(" AND %s $%d", cond, len(args))
+	}
+	if f.KeyID != "" {
+		add("u.key_id =", f.KeyID)
+	}
+	if !f.Since.IsZero() {
+		add("u.created_at >=", f.Since)
+	}
+	if !f.Until.IsZero() {
+		add("u.created_at <", f.Until)
+	}
+	q += " ORDER BY u.created_at, u.id"
+	if f.Limit > 0 {
+		args = append(args, f.Limit)
+		q += fmt.Sprintf(" LIMIT $%d", len(args))
+	}
+	rows, err := p.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Usage{}
+	for rows.Next() {
+		var u Usage
+		if err := rows.Scan(&u.ID, &u.RequestID, &u.KeyID, &u.KeyName, &u.Model,
+			&u.PromptTokens, &u.CompletionTokens, &u.CostMicro, &u.Estimated,
+			&u.Status, &u.LatencyMS, &u.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
 func (p *Postgres) Ping(ctx context.Context) error { return p.pool.Ping(ctx) }
 func (p *Postgres) Close()                         { p.pool.Close() }

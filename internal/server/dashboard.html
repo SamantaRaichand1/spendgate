@@ -71,6 +71,8 @@
     <tbody id="usage"></tbody></table>
     <p id="usage-empty" class="muted" hidden>No requests recorded yet.</p>
     <p><button class="ghost" id="refresh">Refresh</button>
+       <button class="ghost" id="export-csv">Export CSV</button>
+       <button class="ghost" id="export-json">Export JSON</button>
        <button class="ghost" id="disconnect">Disconnect</button></p>
   </div>
 </main>
@@ -135,6 +137,20 @@ $("create-form").onsubmit = async e => {
     e.target.reset(); load();
   } catch (err) { $("secret").textContent = err.message; }
 };
+async function downloadExport(format) {
+  const r = await fetch("/admin/usage/export?format=" + format,
+    { headers: { "Authorization": "Bearer " + token } });
+  if (!r.ok) throw new Error("Export failed: HTTP " + r.status);
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await r.blob());
+  a.download = "spendgate-usage." + format;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  if (r.headers.get("X-Spendgate-Truncated") === "true")
+    alert("Export truncated at the row limit — narrow the range via the API (since/until).");
+}
+$("export-csv").onclick = () => downloadExport("csv").catch(err => alert(err.message));
+$("export-json").onclick = () => downloadExport("json").catch(err => alert(err.message));
 $("refresh").onclick = () => load().catch(err => alert(err.message));
 $("disconnect").onclick = () => { sessionStorage.removeItem("spendgate_admin"); location.reload(); };
 if (token) { $("token").value = token; $("auth-form").requestSubmit(); }
