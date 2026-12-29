@@ -12,9 +12,14 @@ import (
 )
 
 type Config struct {
-	Addr              string
-	UpstreamBaseURL   string
-	UpstreamAPIKey    string
+	Addr            string
+	UpstreamBaseURL string
+	UpstreamAPIKey  string
+	// AnthropicBaseURL / AnthropicAPIKey configure the Anthropic-native
+	// /v1/messages proxy. AnthropicAPIKey empty disables that route
+	// (503); at least one of the two provider keys must be set.
+	AnthropicBaseURL  string
+	AnthropicAPIKey   string
 	AdminToken        string
 	DatabaseURL       string
 	PricingFile       string
@@ -39,6 +44,8 @@ func FromEnv() (Config, error) {
 		Addr:                envOr("ADDR", ":8080"),
 		UpstreamBaseURL:     strings.TrimRight(envOr("UPSTREAM_BASE_URL", "https://api.openai.com"), "/"),
 		UpstreamAPIKey:      os.Getenv("UPSTREAM_API_KEY"),
+		AnthropicBaseURL:    strings.TrimRight(envOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com"), "/"),
+		AnthropicAPIKey:     os.Getenv("ANTHROPIC_API_KEY"),
 		AdminToken:          os.Getenv("ADMIN_TOKEN"),
 		DatabaseURL:         os.Getenv("DATABASE_URL"),
 		PricingFile:         os.Getenv("PRICING_FILE"),
@@ -91,8 +98,8 @@ func FromEnv() (Config, error) {
 			return c, fmt.Errorf("ALERT_WEBHOOK_URL must be an http(s) URL")
 		}
 	}
-	if c.UpstreamAPIKey == "" {
-		return c, fmt.Errorf("UPSTREAM_API_KEY is required")
+	if c.UpstreamAPIKey == "" && c.AnthropicAPIKey == "" {
+		return c, fmt.Errorf("UPSTREAM_API_KEY and/or ANTHROPIC_API_KEY is required")
 	}
 	return c, nil
 }

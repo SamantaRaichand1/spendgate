@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.0 — 2026-12-29
+
+Anthropic-native proxy: `POST /v1/messages` and
+`POST /v1/messages/count_tokens` behind the same spendgate keys,
+budgets, rate limits and model allowlists as the OpenAI route.
+`x-api-key` or Bearer auth, Anthropic error envelopes (budget
+exhaustion is 402 `billing_error`), streaming usage captured from
+`message_start`/`message_delta`, prompt-cache-aware pricing
+(5m creation 1.25x, 1h creation 2x, cache reads 0.1x of input price;
+cache tokens fold into ledger prompt tokens). Configure with
+`ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL`; either provider key alone
+is now sufficient to start.
+
 ## v0.2.0 — 2026-12-29
 
 Budget-alert webhooks: `ALERT_WEBHOOK_URL` receives a JSON event each

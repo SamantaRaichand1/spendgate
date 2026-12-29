@@ -9,6 +9,10 @@ keys with hard monthly/daily budgets, rate limits and model allowlists,
 and records every request's cost in a ledger you can inspect.
 
 - OpenAI-compatible: point existing SDKs at spendgate, swap the key.
+- Anthropic-native too: `POST /v1/messages` (plus `count_tokens`) with
+  the same keys/budgets, `x-api-key` auth, Anthropic error envelopes,
+  streaming usage from `message_start`/`message_delta`, and prompt-cache
+  pricing (5m creation 1.25x, 1h creation 2x, cache reads 0.1x input).
 - Hard budgets (monthly + optional daily, UTC) enforced *before* the
   upstream call via in-flight reservations, so concurrent requests
   cannot race past a cap.
@@ -50,6 +54,16 @@ curl -s localhost:8080/v1/chat/completions -H "Authorization: Bearer sg-..." \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}'
 ```
 
+With `ANTHROPIC_API_KEY` set, Anthropic SDKs work the same way —
+point `base_url` at spendgate and use the spendgate key as the API key:
+
+```bash
+curl -s localhost:8080/v1/messages -H "x-api-key: sg-..." \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{"model":"claude-sonnet-4-5","max_tokens":100,
+       "messages":[{"role":"user","content":"hi"}]}'
+```
+
 Open `http://localhost:8080/` for the dashboard (enter the admin
 token): month/today spend, per-key budget bars, key creation/revocation
 and recent requests. It works on mobile.
@@ -77,7 +91,9 @@ against your provider.
 
 | Env | Default | Meaning |
 |---|---|---|
-| `UPSTREAM_API_KEY` | — (required) | Provider key spendgate calls upstream with |
+| `UPSTREAM_API_KEY` | — | OpenAI-compatible provider key (one of this / `ANTHROPIC_API_KEY` required) |
+| `ANTHROPIC_API_KEY` | — | Enables Anthropic-native `/v1/messages` + `count_tokens` |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Anthropic API base URL |
 | `ADMIN_TOKEN` | — | Enables `/admin/*` and dashboard data |
 | `UPSTREAM_BASE_URL` | `https://api.openai.com` | Any OpenAI-compatible base URL |
 | `DATABASE_URL` | — | Postgres DSN; unset = in-memory store |
@@ -94,10 +110,15 @@ against your provider.
 
 ## API
 
-Client (Bearer spendgate key): `POST /v1/chat/completions`,
-`GET /v1/models`. Errors use the OpenAI envelope with codes
+Client (spendgate key as Bearer token or `x-api-key`):
+`POST /v1/chat/completions`, `GET /v1/models`, `POST /v1/messages`,
+`POST /v1/messages/count_tokens` (free: no budget, no ledger entry).
+Errors use the called provider's envelope — OpenAI codes
 `budget_exceeded` (402), `rate_limited` (429, with `Retry-After`),
-`model_not_allowed` (403), `invalid_api_key` (401).
+`model_not_allowed` (403), `invalid_api_key` (401); Anthropic types
+`billing_error` (402), `rate_limit_error`, `permission_error`,
+`authentication_error`. A provider route with no key configured
+returns 503.
 
 Admin (Bearer `ADMIN_TOKEN`): `POST /admin/keys`, `GET /admin/keys`,
 `DELETE /admin/keys/{id}` (revoke), `GET /admin/usage?limit=100`,
@@ -142,7 +163,7 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=d
 
 ## Roadmap
 
-Multi-replica reservations (Postgres advisory locks), Anthropic-native
-`/v1/messages`, per-key max-tokens caps, usage export.
+Multi-replica reservations (Postgres advisory locks), per-key
+max-tokens caps, usage export.
 
 MIT licensed. Built with AI assistance.

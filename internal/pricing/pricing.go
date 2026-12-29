@@ -48,6 +48,7 @@ func Default() *Table {
 		"gpt-4.1-nano":     {InputPer1M: 0.10, OutputPer1M: 0.40},
 		"o4-mini":          {InputPer1M: 1.10, OutputPer1M: 4.40},
 		"claude-sonnet-4":  {InputPer1M: 3.00, OutputPer1M: 15.00},
+		"claude-haiku-4-5": {InputPer1M: 1.00, OutputPer1M: 5.00},
 		"claude-haiku-3-5": {InputPer1M: 0.80, OutputPer1M: 4.00},
 	})
 }
@@ -102,6 +103,32 @@ func (t *Table) CostMicro(model string, promptTokens, completionTokens int64) (i
 	}
 	return int64(math.Round(float64(promptTokens)*p.InputPer1M +
 		float64(completionTokens)*p.OutputPer1M)), true
+}
+
+// Anthropic prompt-cache multipliers relative to the input price:
+// 5-minute cache creation 1.25x, 1-hour cache creation 2x, cache
+// reads 0.1x. Verify against Anthropic's current pricing page.
+const (
+	CacheCreate5mMultiplier = 1.25
+	CacheCreate1hMultiplier = 2.0
+	CacheReadMultiplier     = 0.1
+)
+
+// CostMicroWithCache is CostMicro plus Anthropic cache-token classes.
+// inputTokens excludes cache tokens, matching Anthropic's usage shape.
+func (t *Table) CostMicroWithCache(model string, inputTokens,
+	cacheCreate5mTokens, cacheCreate1hTokens, cacheReadTokens,
+	outputTokens int64) (int64, bool) {
+	p, ok := t.Lookup(model)
+	if !ok {
+		return 0, false
+	}
+	return int64(math.Round(
+		float64(inputTokens)*p.InputPer1M +
+			float64(cacheCreate5mTokens)*p.InputPer1M*CacheCreate5mMultiplier +
+			float64(cacheCreate1hTokens)*p.InputPer1M*CacheCreate1hMultiplier +
+			float64(cacheReadTokens)*p.InputPer1M*CacheReadMultiplier +
+			float64(outputTokens)*p.OutputPer1M)), true
 }
 
 // Models lists configured model names, sorted.

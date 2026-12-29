@@ -42,3 +42,16 @@ func TestUSDConversion(t *testing.T) {
 		t.Fatal("MicroToUSD")
 	}
 }
+
+func TestCostMicroWithCache(t *testing.T) {
+	tab := Default()
+	// claude-sonnet-4: $3/$15 per 1M. 1000 in, 100 5m-create,
+	// 100 1h-create, 400 cache-read, 500 out.
+	cost, ok := tab.CostMicroWithCache("claude-sonnet-4-5", 1000, 100, 100, 400, 500)
+	if !ok || cost != 11595 {
+		t.Fatalf("cost=%d ok=%v, want 11595 true", cost, ok)
+	}
+	if _, ok := tab.CostMicroWithCache("unknown-model", 1, 1, 1, 1, 1); ok {
+		t.Fatal("unknown model must be unpriced")
+	}
+}
