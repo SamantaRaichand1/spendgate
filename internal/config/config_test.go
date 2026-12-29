@@ -33,3 +33,19 @@ func TestAlertConfigRejectsBadValues(t *testing.T) {
 		t.Fatal("expected error for non-http webhook URL")
 	}
 }
+
+func TestAnthropicOnlyConfig(t *testing.T) {
+	t.Setenv("UPSTREAM_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AnthropicBaseURL != "https://api.anthropic.com" {
+		t.Fatalf("AnthropicBaseURL = %q", c.AnthropicBaseURL)
+	}
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	if _, err := FromEnv(); err == nil {
+		t.Fatal("expected error when no provider key is set")
+	}
+}

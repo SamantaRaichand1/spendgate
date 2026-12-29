@@ -1,5 +1,5 @@
-// Package server is spendgate's HTTP layer: the OpenAI-compatible
-// proxy, the admin API, and the embedded dashboard.
+// Package server is spendgate's HTTP layer: the OpenAI-compatible and
+// Anthropic-native proxies, the admin API, and the embedded dashboard.
 package server
 
 import (
@@ -81,6 +81,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("GET /metrics", s.metrics)
 	mux.HandleFunc("POST /v1/chat/completions", s.proxyChat)
+	mux.HandleFunc("POST /v1/messages", s.proxyMessages)
+	mux.HandleFunc("POST /v1/messages/count_tokens", s.countTokens)
 	mux.HandleFunc("GET /v1/models", s.models)
 	mux.HandleFunc("POST /admin/keys", s.admin(s.createKey))
 	mux.HandleFunc("GET /admin/keys", s.admin(s.listKeys))
@@ -141,23 +143,37 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 // --- client auth ---
 
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (store.Key, bool) {
-	secret := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if secret == "" || secret == r.Header.Get("Authorization") {
-		writeError(w, http.StatusUnauthorized, "missing_api_key", "missing Bearer API key")
+	return s.authenticateAs(w, r, false)
+}
+
+// authenticateAs accepts a spendgate secret as Bearer token (OpenAI
+// style) or x-api-key header (Anthropic style). anthropic selects the
+// error envelope so each SDK surfaces errors natively.
+func (s *Server) authenticateAs(w http.ResponseWriter, r *http.Request, anthropic bool) (store.Key, bool) {
+	secret := ""
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		secret = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	if secret == "" {
+		secret = strings.TrimSpace(r.Header.Get("x-api-key"))
+	}
+	if secret == "" {
+		writeProxyError(w, anthropic, http.StatusUnauthorized, "missing_api_key",
+			"missing API key (Bearer token or x-api-key header)")
 		return store.Key{}, false
 	}
 	key, err := s.store.GetKeyByHash(r.Context(), store.HashSecret(secret))
 	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusUnauthorized, "invalid_api_key", "invalid API key")
+		writeProxyError(w, anthropic, http.StatusUnauthorized, "invalid_api_key", "invalid API key")
 		return store.Key{}, false
 	}
 	if err != nil {
 		s.log.Error("auth lookup", "err", err)
-		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		writeProxyError(w, anthropic, http.StatusInternalServerError, "internal", "internal error")
 		return store.Key{}, false
 	}
 	if key.Revoked {
-		writeError(w, http.StatusUnauthorized, "key_revoked", "API key revoked")
+		writeProxyError(w, anthropic, http.StatusUnauthorized, "key_revoked", "API key revoked")
 		return store.Key{}, false
 	}
 	return key, true
@@ -259,34 +275,43 @@ type usage struct {
 	CompletionTokens int64 `json:"completion_tokens"`
 }
 
-func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
-	start := s.now()
-	key, ok := s.authenticate(w, r)
+// prepareProxy runs the shared pre-flight for both provider routes:
+// auth, rate limit, body/model validation, model allowlist, and (when
+// withBudget) the budget reservation. On failure it has already
+// written the provider-shaped error. Caller must settle the
+// reservation when ok.
+func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
+	anthropic, withBudget bool) (key store.Key, body []byte, req chatRequest,
+	reserved int64, priced, ok bool) {
+	key, ok = s.authenticateAs(w, r, anthropic)
 	if !ok {
-		return
+		return key, nil, req, 0, false, false
 	}
 	if allowed, retry := s.limiter.Allow(key.ID, key.RPM); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
-		writeError(w, http.StatusTooManyRequests, "rate_limited",
+		writeProxyError(w, anthropic, http.StatusTooManyRequests, "rate_limited",
 			fmt.Sprintf("rate limit exceeded for key %q", key.Name))
-		return
+		return key, nil, req, 0, false, false
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes))
 	if err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body too large")
-		return
+		writeProxyError(w, anthropic, http.StatusRequestEntityTooLarge,
+			"body_too_large", "request body too large")
+		return key, nil, req, 0, false, false
 	}
-	var req chatRequest
 	if err := json.Unmarshal(body, &req); err != nil || req.Model == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "body must be JSON with a model")
-		return
+		writeProxyError(w, anthropic, http.StatusBadRequest, "invalid_request",
+			"body must be JSON with a model")
+		return key, nil, req, 0, false, false
 	}
 	if len(key.AllowedModels) > 0 && !modelAllowed(key.AllowedModels, req.Model) {
-		writeError(w, http.StatusForbidden, "model_not_allowed",
+		writeProxyError(w, anthropic, http.StatusForbidden, "model_not_allowed",
 			fmt.Sprintf("model %q is not allowed for key %q", req.Model, key.Name))
-		return
+		return key, nil, req, 0, false, false
 	}
-
+	if !withBudget {
+		return key, body, req, 0, false, true
+	}
 	// Reserve an estimate: ~4 chars/token of request body plus the
 	// requested (or default) output cap, priced at the model's rates.
 	outTokens := s.cfg.ReserveOutputTokens
@@ -294,15 +319,29 @@ func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
 		outTokens = *req.MaxTokens
 	}
 	estimate, priced := s.prices.CostMicro(req.Model, int64(len(body))/4+1, outTokens)
-	reserved, err := s.reserve(r.Context(), key, estimate)
+	reserved, err = s.reserve(r.Context(), key, estimate)
 	if errors.Is(err, errBudgetExceeded) {
-		writeError(w, http.StatusPaymentRequired, "budget_exceeded",
+		writeProxyError(w, anthropic, http.StatusPaymentRequired, "budget_exceeded",
 			fmt.Sprintf("budget exceeded for key %q", key.Name))
-		return
+		return key, nil, req, 0, priced, false
 	}
 	if err != nil {
 		s.log.Error("reserve", "err", err)
-		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		writeProxyError(w, anthropic, http.StatusInternalServerError, "internal", "internal error")
+		return key, nil, req, 0, priced, false
+	}
+	return key, body, req, reserved, priced, true
+}
+
+func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
+	start := s.now()
+	if s.cfg.UpstreamAPIKey == "" {
+		writeError(w, http.StatusServiceUnavailable, "provider_not_configured",
+			"UPSTREAM_API_KEY is not configured")
+		return
+	}
+	key, body, req, reserved, priced, ok := s.prepareProxy(w, r, false, true)
+	if !ok {
 		return
 	}
 	defer s.settle(key.ID, reserved)

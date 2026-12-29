@@ -26,13 +26,20 @@ dashboard / admin API ───────▶│  auth        │
    mutex, together with the ledger query, so concurrent requests
    cannot both pass against the same remaining budget. Exhausted
    budget → `402` and the upstream is never called.
-5. **Proxy** — body forwarded unchanged except the Authorization header
-   (provider key substituted) and, for streaming, injected
+5. **Proxy** — body forwarded unchanged except credentials (provider
+   key substituted: Bearer for OpenAI-compatible, `x-api-key` for
+   Anthropic, whose `anthropic-version`/`anthropic-beta` headers are
+   forwarded) and, for OpenAI streaming, injected
    `stream_options.include_usage` (configurable). No retries:
-   completions are not idempotent.
+   completions are not idempotent. Both provider routes share steps
+   1–4 and 6; only wire format, error envelope and usage shape differ.
+   Anthropic `count_tokens` skips reservation and ledger (it is free).
 6. **Settle** — reservation released; actual cost from provider
    `usage` (non-streaming body or final SSE chunk) written to the
-   ledger. Missing usage (e.g. upstream ignores `include_usage`) falls
+   ledger (Anthropic: `message_start` input/cache tokens plus
+   cumulative `message_delta` output when streaming; cache tokens are
+   priced at 1.25x/2x/0.1x of input and folded into prompt tokens).
+   Missing usage (e.g. upstream ignores `include_usage`) falls
    back to a content-length estimate flagged `estimated=true`.
    Unpriced models record $0, also flagged.
 
