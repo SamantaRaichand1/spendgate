@@ -1,0 +1,155 @@
+// Package alerts delivers budget-threshold webhook notifications.
+//
+// Delivery is asynchronous and bounded: events go through a fixed-size
+// queue drained by one worker, so a slow or dead webhook endpoint can
+// never block or fail a proxied request. Events that cannot be queued
+// are dropped and logged. Each event is retried a few times with
+// backoff; receivers should deduplicate on the event id, since a retry
+// after a lost response can deliver the same event twice.
+package alerts
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"time"
+)
+
+// Event is one budget-threshold crossing for one key and period.
+type Event struct {
+	ID             string    `json:"id"`
+	Type           string    `json:"type"` // always "budget_threshold"
+	KeyID          string    `json:"key_id"`
+	KeyName        string    `json:"key_name"`
+	Period         string    `json:"period"` // "monthly" or "daily"
+	ThresholdPct   int       `json:"threshold_pct"`
+	BudgetMicroUSD int64     `json:"budget_micro_usd"`
+	SpentMicroUSD  int64     `json:"spent_micro_usd"`
+	PeriodStart    time.Time `json:"period_start"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// Crossed returns the thresholds (percent of budget) that spending moved
+// across when it went from beforeMicro to afterMicro. A threshold fires
+// exactly when before < threshold <= after, so steady spending past a
+// threshold does not re-fire it.
+func Crossed(budgetMicro, beforeMicro, afterMicro int64, thresholds []int) []int {
+	if budgetMicro <= 0 || afterMicro <= beforeMicro {
+		return nil
+	}
+	var out []int
+	for _, pct := range thresholds {
+		// Compare in percent-micro to stay in integer arithmetic:
+		// spent/budget >= pct/100  <=>  spent*100 >= budget*pct.
+		if beforeMicro*100 < budgetMicro*int64(pct) && afterMicro*100 >= budgetMicro*int64(pct) {
+			out = append(out, pct)
+		}
+	}
+	return out
+}
+
+// Dispatcher POSTs events as JSON to one webhook URL.
+type Dispatcher struct {
+	url    string
+	secret string
+	client *http.Client
+	log    *slog.Logger
+	queue  chan Event
+	done   chan struct{}
+	// retryDelays is a field so tests can shrink it.
+	retryDelays []time.Duration
+}
+
+func New(url, secret string, log *slog.Logger) *Dispatcher {
+	d := &Dispatcher{
+		url: url, secret: secret, log: log,
+		client:      &http.Client{Timeout: 5 * time.Second},
+		queue:       make(chan Event, 64),
+		done:        make(chan struct{}),
+		retryDelays: []time.Duration{time.Second, 5 * time.Second, 25 * time.Second},
+	}
+	go d.run()
+	return d
+}
+
+// Enqueue queues an event without blocking; a full queue drops it.
+func (d *Dispatcher) Enqueue(e Event) {
+	select {
+	case d.queue <- e:
+	default:
+		d.log.Warn("alert webhook queue full, dropping event",
+			"event_id", e.ID, "key", e.KeyName, "threshold_pct", e.ThresholdPct)
+	}
+}
+
+// Close stops the worker after the queue drains or ctx expires.
+func (d *Dispatcher) Close(ctx context.Context) {
+	close(d.queue)
+	select {
+	case <-d.done:
+	case <-ctx.Done():
+		d.log.Warn("alert webhook shutdown timed out with events undelivered")
+	}
+}
+
+func (d *Dispatcher) run() {
+	defer close(d.done)
+	for e := range d.queue {
+		d.deliver(e)
+	}
+}
+
+func (d *Dispatcher) deliver(e Event) {
+	body, err := json.Marshal(e)
+	if err != nil {
+		d.log.Error("alert webhook marshal", "err", err, "event_id", e.ID)
+		return
+	}
+	for attempt := 0; ; attempt++ {
+		err = d.post(body, e.ID)
+		if err == nil {
+			return
+		}
+		if attempt >= len(d.retryDelays) {
+			d.log.Error("alert webhook delivery failed, giving up",
+				"err", err, "event_id", e.ID, "key", e.KeyName)
+			return
+		}
+		d.log.Warn("alert webhook delivery failed, retrying",
+			"err", err, "event_id", e.ID, "attempt", attempt+1)
+		time.Sleep(d.retryDelays[attempt])
+	}
+}
+
+func (d *Dispatcher) post(body []byte, eventID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Spendgate-Event-Id", eventID)
+	if d.secret != "" {
+		mac := hmac.New(sha256.New, []byte(d.secret))
+		mac.Write(body)
+		req.Header.Set("X-Spendgate-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("webhook returned %s", resp.Status)
+	}
+	return nil
+}

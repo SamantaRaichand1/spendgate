@@ -16,6 +16,9 @@ and records every request's cost in a ledger you can inspect.
 - Streaming supported; usage is captured from the final SSE chunk
   (spendgate injects `stream_options.include_usage` unless disabled).
 - Money is integer micro-USD end to end — no float drift.
+- Budget-alert webhooks at configurable spend thresholds (default
+  50/80/100% of daily and monthly budgets), HMAC-signed if you set a
+  secret, delivered async with retries — never blocking a request.
 - Postgres ledger (or in-memory for a quick local try), embedded
   dashboard, Prometheus metrics, structured JSON logs.
 - Single static binary / distroless Docker image. No retries on
@@ -85,6 +88,9 @@ against your provider.
 | `UPSTREAM_TIMEOUT_SECONDS` | `120` | Upstream client timeout |
 | `INJECT_STREAM_USAGE` | `true` | Add `stream_options.include_usage` to streaming requests |
 | `RESERVE_OUTPUT_TOKENS` | `1024` | Output-token estimate when `max_tokens` is unset |
+| `ALERT_WEBHOOK_URL` | — | POST budget-threshold events here |
+| `ALERT_WEBHOOK_SECRET` | — | HMAC-SHA256 sign webhook bodies (`X-Spendgate-Signature: sha256=…`) |
+| `ALERT_THRESHOLDS` | `50,80,100` | Percent-of-budget thresholds that fire an alert |
 
 ## API
 
@@ -98,6 +104,26 @@ Admin (Bearer `ADMIN_TOKEN`): `POST /admin/keys`, `GET /admin/keys`,
 `GET /admin/summary`. Ops: `GET /healthz`, `GET /readyz`,
 `GET /metrics` (Prometheus; unauthenticated — keep it on a trusted
 network or behind your ingress).
+
+## Budget alerts
+
+With `ALERT_WEBHOOK_URL` set, spendgate POSTs one JSON event each time
+a key's daily or monthly spend crosses a threshold — exactly once per
+crossing, so steady spending past 80% does not re-alert:
+
+```json
+{"id":"evt_…","type":"budget_threshold","key_id":"key_…","key_name":"ci-evals",
+ "period":"monthly","threshold_pct":80,"budget_micro_usd":50000000,
+ "spent_micro_usd":41234567,"period_start":"2026-12-01T00:00:00Z",
+ "created_at":"2026-12-29T12:00:00Z"}
+```
+
+Delivery is asynchronous (bounded queue, 3 retries with backoff, 5s
+timeout) and never blocks or fails a proxied request; a full queue
+drops events with a warning log. Deduplicate on `id` — a retry after a
+lost response can deliver twice. Verify `X-Spendgate-Signature` when
+`ALERT_WEBHOOK_SECRET` is set. Alert state is derived from the ledger,
+so restarts do not re-fire thresholds already crossed.
 
 ## Security notes
 
@@ -117,7 +143,6 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=d
 ## Roadmap
 
 Multi-replica reservations (Postgres advisory locks), Anthropic-native
-`/v1/messages`, budget alerts (webhook at 80%/100%), per-key
-max-tokens caps, usage export.
+`/v1/messages`, per-key max-tokens caps, usage export.
 
 MIT licensed. Built with AI assistance.

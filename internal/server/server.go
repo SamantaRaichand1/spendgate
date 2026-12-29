@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SamantaRaichand1/spendgate/internal/alerts"
 	"github.com/SamantaRaichand1/spendgate/internal/config"
 	"github.com/SamantaRaichand1/spendgate/internal/pricing"
 	"github.com/SamantaRaichand1/spendgate/internal/ratelimit"
@@ -42,15 +43,32 @@ type Server struct {
 	// shared via Postgres. See docs/architecture.md.
 	resMu    sync.Mutex
 	reserved map[string]int64
+
+	// Budget-alert webhook (nil when ALERT_WEBHOOK_URL is unset).
+	// alertMu serialises ledger write + threshold check so concurrent
+	// requests cannot double-fire or skip a crossing.
+	alerter *alerts.Dispatcher
+	alertMu sync.Mutex
 }
 
 func New(cfg config.Config, st store.Store, prices *pricing.Table, log *slog.Logger) *Server {
-	return &Server{
+	s := &Server{
 		cfg: cfg, store: st, prices: prices, log: log,
 		limiter:  ratelimit.New(),
 		client:   &http.Client{Timeout: cfg.UpstreamTimeout},
 		now:      time.Now,
 		reserved: map[string]int64{},
+	}
+	if cfg.AlertWebhookURL != "" {
+		s.alerter = alerts.New(cfg.AlertWebhookURL, cfg.AlertWebhookSecret, log)
+	}
+	return s
+}
+
+// Close drains pending budget-alert webhooks. Call after HTTP shutdown.
+func (s *Server) Close(ctx context.Context) {
+	if s.alerter != nil {
+		s.alerter.Close(ctx)
 	}
 }
 
@@ -435,8 +453,50 @@ func (s *Server) record(r *http.Request, key store.Key, model string, u usage,
 	// Ledger writes must not fail the client request, but must be loud.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if s.alerter != nil && costMicro > 0 {
+		// Serialise write + crossing check: before/after totals are
+		// only exact if no other request records in between.
+		s.alertMu.Lock()
+		defer s.alertMu.Unlock()
+	}
 	if err := s.store.RecordUsage(ctx, entry); err != nil {
 		s.log.Error("record usage", "err", err, "request_id", entry.RequestID)
+		return
+	}
+	if s.alerter != nil && costMicro > 0 {
+		s.checkBudgetAlerts(ctx, key, costMicro)
+	}
+}
+
+// checkBudgetAlerts enqueues a webhook event for each daily/monthly
+// threshold this request's cost crossed. Caller holds alertMu.
+func (s *Server) checkBudgetAlerts(ctx context.Context, key store.Key, costMicro int64) {
+	now := s.now()
+	for _, period := range []struct {
+		name   string
+		budget int64
+		since  time.Time
+	}{
+		{"monthly", key.MonthlyBudgetMicro, monthStart(now)},
+		{"daily", key.DailyBudgetMicro, dayStart(now)},
+	} {
+		if period.budget <= 0 {
+			continue
+		}
+		totals, err := s.store.UsageForKey(ctx, key.ID, period.since)
+		if err != nil {
+			s.log.Error("budget alert totals", "err", err, "key", key.Name)
+			continue
+		}
+		after := totals.CostMicro
+		for _, pct := range alerts.Crossed(period.budget, after-costMicro, after, s.cfg.AlertThresholds) {
+			s.alerter.Enqueue(alerts.Event{
+				ID: store.NewID("evt_"), Type: "budget_threshold",
+				KeyID: key.ID, KeyName: key.Name, Period: period.name,
+				ThresholdPct: pct, BudgetMicroUSD: period.budget,
+				SpentMicroUSD: after, PeriodStart: period.since, CreatedAt: now,
+			})
+		}
 	}
 }
 
