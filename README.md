@@ -14,8 +14,8 @@ and records every request's cost in a ledger you can inspect.
   streaming usage from `message_start`/`message_delta`, and prompt-cache
   pricing (5m creation 1.25x, 1h creation 2x, cache reads 0.1x input).
 - Hard budgets (monthly + optional daily, UTC) enforced *before* the
-  upstream call via in-flight reservations, so concurrent requests
-  cannot race past a cap.
+  upstream call via in-flight reservations in Postgres, so concurrent
+  requests — including on different replicas — cannot race past a cap.
 - Per-key requests/minute limits and model allowlists.
 - Streaming supported; usage is captured from the final SSE chunk
   (spendgate injects `stream_options.include_usage` unless disabled).
@@ -81,9 +81,11 @@ the upstream is never called. After the response, the reservation is
 released and the actual cost — from the provider's `usage` — is
 written to the ledger. A single request can settle slightly over its
 reservation (output longer than estimated); subsequent requests are
-then blocked until the period resets. Reservations are in-process, so
-strict enforcement assumes one replica; the ledger is shared via
-Postgres. See [docs/architecture.md](docs/architecture.md).
+then blocked until the period resets. Reservations live in the store:
+with Postgres, the budget check is serialised per key with an advisory
+lock, so strict enforcement holds across replicas sharing one database
+(holds expire if a replica dies mid-request). Rate limits remain
+per-replica. See [docs/architecture.md](docs/architecture.md).
 
 Unpriced models cost $0 and are flagged `estimated` in the ledger —
 configure prices for every model you allow. Built-in prices cover a

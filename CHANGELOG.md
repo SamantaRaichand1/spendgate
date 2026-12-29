@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.5.0 — 2026-12-30
+
+Multi-replica budget enforcement: in-flight reservations moved from
+process memory into the store. With Postgres, the budget check is
+serialised per key with a transaction-scoped advisory lock and holds
+are rows in `spendgate_reservations` with an expiry (upstream timeout
++ margin, min 5m), so concurrent requests on different replicas
+cannot race past a cap and a crashed replica's hold frees itself.
+Schema DDL at startup is likewise advisory-locked so replicas can
+start together. Rate limits remain per-replica.
+
+## v0.4.0 — 2026-12-29
+
+Usage export: `GET /admin/usage/export` as CSV or JSON for billing
+reconciliation, filterable by date range and key, with explicit
+truncation signalling and formula-injection-safe CSV.
+
 ## v0.3.0 — 2026-12-29
 
 Anthropic-native proxy: `POST /v1/messages` and

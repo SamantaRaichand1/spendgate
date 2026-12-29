@@ -40,6 +40,15 @@ CREATE INDEX IF NOT EXISTS spendgate_usage_key_time
   ON spendgate_usage (key_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS spendgate_usage_time
   ON spendgate_usage (created_at DESC);
+CREATE TABLE IF NOT EXISTS spendgate_reservations (
+  id TEXT PRIMARY KEY,
+  key_id TEXT NOT NULL REFERENCES spendgate_keys(id),
+  amount_micro BIGINT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS spendgate_reservations_key_expiry
+  ON spendgate_reservations (key_id, expires_at);
 `
 
 // Postgres is the durable Store. Migrations are idempotent DDL applied
@@ -52,7 +61,24 @@ func NewPostgres(ctx context.Context, url string) (*Postgres, error) {
 		return nil, fmt.Errorf("connect postgres: %w", err)
 	}
 	p := &Postgres{pool: pool}
-	if _, err := pool.Exec(ctx, schema); err != nil {
+	// Serialise DDL across replicas starting together: concurrent
+	// CREATE TABLE IF NOT EXISTS can still collide in the catalog.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtext('spendgate-schema'))`); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+	if _, err := tx.Exec(ctx, schema); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
@@ -216,6 +242,84 @@ func (p *Postgres) UsageInRange(ctx context.Context, f UsageFilter) ([]Usage, er
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// TryReserve serialises per key with a transaction-scoped advisory
+// lock, so replicas sharing this database cannot both pass against
+// the same remaining budget. Expired holds (crashed replica, lost
+// release) are pruned for the key inside the same transaction.
+func (p *Postgres) TryReserve(ctx context.Context, req ReservationRequest) (int64, bool, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtext($1))`, "spendgate:"+req.KeyID); err != nil {
+		return 0, false, err
+	}
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM spendgate_reservations WHERE key_id=$1 AND expires_at <= $2`,
+		req.KeyID, req.Now); err != nil {
+		return 0, false, err
+	}
+	var heldTotal int64
+	if err := tx.QueryRow(ctx,
+		`SELECT COALESCE(SUM(amount_micro),0) FROM spendgate_reservations
+		 WHERE key_id=$1 AND expires_at > $2`, req.KeyID, req.Now).
+		Scan(&heldTotal); err != nil {
+		return 0, false, err
+	}
+	var remaining *int64 // nil = unlimited
+	for _, period := range []struct {
+		budget int64
+		since  time.Time
+	}{
+		{req.MonthlyBudgetMicro, req.MonthStart},
+		{req.DailyBudgetMicro, req.DayStart},
+	} {
+		if period.budget <= 0 {
+			continue
+		}
+		var spent int64
+		if err := tx.QueryRow(ctx,
+			`SELECT COALESCE(SUM(cost_micro),0) FROM spendgate_usage
+			 WHERE key_id=$1 AND created_at >= $2`, req.KeyID, period.since).
+			Scan(&spent); err != nil {
+			return 0, false, err
+		}
+		left := period.budget - spent - heldTotal
+		if remaining == nil || left < *remaining {
+			v := left
+			remaining = &v
+		}
+	}
+	if remaining != nil && *remaining <= 0 {
+		return 0, false, tx.Commit(ctx)
+	}
+	held := req.EstimateMicro
+	if remaining != nil && held > *remaining {
+		held = *remaining
+	}
+	if held < 0 {
+		held = 0
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO spendgate_reservations
+		(id, key_id, amount_micro, created_at, expires_at)
+		VALUES ($1,$2,$3,$4,$5)`,
+		req.ID, req.KeyID, held, req.Now, req.ExpiresAt); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, false, err
+	}
+	return held, true, nil
+}
+
+func (p *Postgres) ReleaseReservation(ctx context.Context, id string) error {
+	_, err := p.pool.Exec(ctx,
+		`DELETE FROM spendgate_reservations WHERE id=$1`, id)
+	return err
 }
 
 func (p *Postgres) Ping(ctx context.Context) error { return p.pool.Ping(ctx) }
