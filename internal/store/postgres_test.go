@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -84,5 +85,72 @@ func TestPostgresStore(t *testing.T) {
 	}
 	if err := st.RevokeKey(ctx, "key_missing"); err != ErrNotFound {
 		t.Fatalf("revoke missing: %v", err)
+	}
+
+	// Multi-replica reservations: two store instances (separate pools,
+	// as two spendgate replicas would have) racing to reserve against
+	// one $1 budget with $0.30 estimates must never hold more than $1
+	// in total — the per-key advisory lock serialises the check.
+	replica, err := NewPostgres(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replica.Close()
+	now := time.Now()
+	const workers = 20
+	var wg sync.WaitGroup
+	results := make(chan int64, workers)
+	ids := make(chan string, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			st := st
+			if i%2 == 1 {
+				st = replica
+			}
+			req := reserveReq(got.ID, 300_000, 1_000_000, 0, now)
+			held, ok, err := st.TryReserve(ctx, req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if ok {
+				results <- held
+				ids <- req.ID
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(results)
+	close(ids)
+	var total int64
+	var admitted int
+	for held := range results {
+		total += held
+		admitted++
+	}
+	// $0.30 x3 + one capped $0.10 = $1 exactly. (Settled spend above
+	// is 450 micro-USD inside the window, so allow that slack.)
+	if total > 1_000_000 || total < 999_000 || admitted != 4 {
+		t.Fatalf("replicas admitted=%d total held=%d, want 4 holds totalling ~$1", admitted, total)
+	}
+	// Releasing every hold frees the budget for a fresh reservation.
+	for id := range ids {
+		if err := replica.ReleaseReservation(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok, err := st.TryReserve(ctx, reserveReq(got.ID, 900_000, 1_000_000, 0, now)); err != nil || !ok {
+		t.Fatalf("reserve after release: ok=%v err=%v", ok, err)
+	}
+	// An expired hold is pruned and does not block.
+	expired := reserveReq(got.ID, 1_000_000, 0, 0, now)
+	expired.ExpiresAt = now.Add(-time.Minute)
+	if _, ok, err := st.TryReserve(ctx, expired); err != nil || !ok {
+		t.Fatalf("expired-hold setup: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := replica.TryReserve(ctx, reserveReq(got.ID, 50_000, 1_000_000, 0, now)); err != nil || !ok {
+		t.Fatalf("reserve past expired hold: ok=%v err=%v", ok, err)
 	}
 }

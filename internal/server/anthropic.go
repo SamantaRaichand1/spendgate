@@ -120,11 +120,11 @@ func (s *Server) proxyMessages(w http.ResponseWriter, r *http.Request) {
 	if !s.anthropicConfigured(w) {
 		return
 	}
-	key, body, req, reserved, priced, ok := s.prepareProxy(w, r, true, true)
+	key, body, req, reservationID, priced, ok := s.prepareProxy(w, r, true, true)
 	if !ok {
 		return
 	}
-	defer s.settle(key.ID, reserved)
+	defer s.settle(reservationID)
 
 	// No retries: messages are not idempotent and a retry could
 	// double-bill the upstream account.

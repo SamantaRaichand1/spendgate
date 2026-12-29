@@ -64,6 +64,23 @@ type UsageFilter struct {
 	Limit int
 }
 
+// ReservationRequest asks the store to hold EstimateMicro against a
+// key's budgets until ExpiresAt. Budgets <= 0 mean unlimited for that
+// period. MonthStart/DayStart bound the ledger sums the hold is
+// checked against; Now is the caller's clock (expired holds are
+// ignored and pruned).
+type ReservationRequest struct {
+	ID                 string
+	KeyID              string
+	EstimateMicro      int64
+	MonthlyBudgetMicro int64
+	DailyBudgetMicro   int64
+	MonthStart         time.Time
+	DayStart           time.Time
+	Now                time.Time
+	ExpiresAt          time.Time
+}
+
 type Store interface {
 	CreateKey(ctx context.Context, k Key) error
 	UpsertKeyByHash(ctx context.Context, k Key) error
@@ -74,6 +91,17 @@ type Store interface {
 	UsageForKey(ctx context.Context, keyID string, since time.Time) (Totals, error)
 	ListUsage(ctx context.Context, limit int) ([]Usage, error)
 	UsageInRange(ctx context.Context, f UsageFilter) ([]Usage, error)
+	// TryReserve atomically checks settled spend plus all live
+	// reservations for the key against its budgets and, if anything
+	// remains, records a hold of min(estimate, remaining). It returns
+	// the held amount and ok=false (no hold recorded) when the budget
+	// is exhausted. With Postgres the check is serialised per key
+	// across replicas, so concurrent requests on different replicas
+	// cannot both pass against the same remaining budget.
+	TryReserve(ctx context.Context, req ReservationRequest) (held int64, ok bool, err error)
+	// ReleaseReservation drops a hold. Idempotent: releasing an
+	// unknown or already-expired reservation is not an error.
+	ReleaseReservation(ctx context.Context, id string) error
 	Ping(ctx context.Context) error
 	Close()
 }
@@ -109,10 +137,18 @@ type Memory struct {
 	keys  map[string]Key // by id
 	byHsh map[string]string
 	usage []Usage
+	res   map[string]memoryReservation // by reservation id
+}
+
+type memoryReservation struct {
+	keyID     string
+	amount    int64
+	expiresAt time.Time
 }
 
 func NewMemory() *Memory {
-	return &Memory{keys: map[string]Key{}, byHsh: map[string]string{}}
+	return &Memory{keys: map[string]Key{}, byHsh: map[string]string{},
+		res: map[string]memoryReservation{}}
 }
 
 func (m *Memory) CreateKey(_ context.Context, k Key) error {
@@ -231,6 +267,66 @@ func (m *Memory) UsageInRange(_ context.Context, f UsageFilter) ([]Usage, error)
 		}
 	}
 	return out, nil
+}
+
+func (m *Memory) TryReserve(_ context.Context, req ReservationRequest) (int64, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Prune expired holds and sum the live ones for this key. A hold
+	// counts against both periods, matching the pre-multi-replica
+	// in-process behaviour.
+	var heldTotal int64
+	for id, r := range m.res {
+		if !r.expiresAt.After(req.Now) {
+			delete(m.res, id)
+			continue
+		}
+		if r.keyID == req.KeyID {
+			heldTotal += r.amount
+		}
+	}
+	var remaining *int64 // nil = unlimited
+	for _, period := range []struct {
+		budget int64
+		since  time.Time
+	}{
+		{req.MonthlyBudgetMicro, req.MonthStart},
+		{req.DailyBudgetMicro, req.DayStart},
+	} {
+		if period.budget <= 0 {
+			continue
+		}
+		var spent int64
+		for _, u := range m.usage {
+			if u.KeyID == req.KeyID && !u.CreatedAt.Before(period.since) {
+				spent += u.CostMicro
+			}
+		}
+		left := period.budget - spent - heldTotal
+		if remaining == nil || left < *remaining {
+			v := left
+			remaining = &v
+		}
+	}
+	if remaining != nil && *remaining <= 0 {
+		return 0, false, nil
+	}
+	held := req.EstimateMicro
+	if remaining != nil && held > *remaining {
+		held = *remaining
+	}
+	if held < 0 {
+		held = 0
+	}
+	m.res[req.ID] = memoryReservation{keyID: req.KeyID, amount: held, expiresAt: req.ExpiresAt}
+	return held, true, nil
+}
+
+func (m *Memory) ReleaseReservation(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.res, id)
+	return nil
 }
 
 func (m *Memory) Ping(context.Context) error { return nil }

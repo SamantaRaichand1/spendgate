@@ -38,11 +38,9 @@ type Server struct {
 	log     *slog.Logger
 	now     func() time.Time
 
-	// In-flight budget reservations per key id, in micro-USD. Strict
-	// enforcement is therefore single-replica; the ledger itself is
-	// shared via Postgres. See docs/architecture.md.
-	resMu    sync.Mutex
-	reserved map[string]int64
+	// Budget reservations live in the store, so with Postgres strict
+	// budget enforcement holds across replicas. See
+	// docs/architecture.md.
 
 	// Budget-alert webhook (nil when ALERT_WEBHOOK_URL is unset).
 	// alertMu serialises ledger write + threshold check so concurrent
@@ -54,10 +52,9 @@ type Server struct {
 func New(cfg config.Config, st store.Store, prices *pricing.Table, log *slog.Logger) *Server {
 	s := &Server{
 		cfg: cfg, store: st, prices: prices, log: log,
-		limiter:  ratelimit.New(),
-		client:   &http.Client{Timeout: cfg.UpstreamTimeout},
-		now:      time.Now,
-		reserved: map[string]int64{},
+		limiter: ratelimit.New(),
+		client:  &http.Client{Timeout: cfg.UpstreamTimeout},
+		now:     time.Now,
 	}
 	if cfg.AlertWebhookURL != "" {
 		s.alerter = alerts.New(cfg.AlertWebhookURL, cfg.AlertWebhookSecret, log)
@@ -208,57 +205,50 @@ func dayStart(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
 }
 
-// reserve checks daily/monthly budgets and holds an estimate against
-// them until settle. Returns the reserved amount and whether the
-// request may proceed.
-func (s *Server) reserve(ctx context.Context, key store.Key, estimateMicro int64) (int64, error) {
-	// Hold resMu across the usage query so two concurrent requests
-	// cannot both pass against the same remaining budget.
-	s.resMu.Lock()
-	defer s.resMu.Unlock()
+// reserve holds an estimate against the key's daily/monthly budgets
+// in the store until settle, so the hold is visible to every replica
+// sharing the store. Returns the reservation id to settle.
+func (s *Server) reserve(ctx context.Context, key store.Key, estimateMicro int64) (string, error) {
 	now := s.now()
-	var remaining *int64 // nil = unlimited
-	for _, period := range []struct {
-		budget int64
-		since  time.Time
-	}{
-		{key.MonthlyBudgetMicro, monthStart(now)},
-		{key.DailyBudgetMicro, dayStart(now)},
-	} {
-		if period.budget <= 0 {
-			continue
-		}
-		totals, err := s.store.UsageForKey(ctx, key.ID, period.since)
-		if err != nil {
-			return 0, err
-		}
-		left := period.budget - totals.CostMicro - s.reserved[key.ID]
-		if remaining == nil || left < *remaining {
-			v := left
-			remaining = &v
-		}
+	// The hold must outlive the upstream call (the HTTP client timeout
+	// bounds it, streaming included) plus ledger write and release.
+	// If this process dies first, expiry frees the budget instead of
+	// wedging the key.
+	ttl := s.cfg.UpstreamTimeout + 2*time.Minute
+	if ttl < 5*time.Minute {
+		ttl = 5 * time.Minute
 	}
-	if remaining != nil && *remaining <= 0 {
-		return 0, errBudgetExceeded
+	id := store.NewID("res_")
+	_, ok, err := s.store.TryReserve(ctx, store.ReservationRequest{
+		ID: id, KeyID: key.ID, EstimateMicro: estimateMicro,
+		MonthlyBudgetMicro: key.MonthlyBudgetMicro,
+		DailyBudgetMicro:   key.DailyBudgetMicro,
+		MonthStart:         monthStart(now), DayStart: dayStart(now),
+		Now: now, ExpiresAt: now.Add(ttl),
+	})
+	if err != nil {
+		return "", err
 	}
-	if remaining != nil && estimateMicro > *remaining {
-		estimateMicro = *remaining
+	if !ok {
+		return "", errBudgetExceeded
 	}
-	if estimateMicro < 0 {
-		estimateMicro = 0
-	}
-	s.reserved[key.ID] += estimateMicro
-	return estimateMicro, nil
+	return id, nil
 }
 
 var errBudgetExceeded = errors.New("budget exceeded")
 
-func (s *Server) settle(keyID string, reservedMicro int64) {
-	s.resMu.Lock()
-	defer s.resMu.Unlock()
-	s.reserved[keyID] -= reservedMicro
-	if s.reserved[keyID] <= 0 {
-		delete(s.reserved, keyID)
+// settle releases a reservation. It runs after the ledger write, so
+// there is no window where neither the hold nor the settled cost
+// counts; a failed release only leaves the hold to expire, which is
+// conservative, but it is logged loudly.
+func (s *Server) settle(reservationID string) {
+	if reservationID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.store.ReleaseReservation(ctx, reservationID); err != nil {
+		s.log.Error("release reservation", "err", err, "reservation_id", reservationID)
 	}
 }
 
@@ -283,35 +273,35 @@ type usage struct {
 // reservation when ok.
 func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
 	anthropic, withBudget bool) (key store.Key, body []byte, req chatRequest,
-	reserved int64, priced, ok bool) {
+	reservationID string, priced, ok bool) {
 	key, ok = s.authenticateAs(w, r, anthropic)
 	if !ok {
-		return key, nil, req, 0, false, false
+		return key, nil, req, "", false, false
 	}
 	if allowed, retry := s.limiter.Allow(key.ID, key.RPM); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
 		writeProxyError(w, anthropic, http.StatusTooManyRequests, "rate_limited",
 			fmt.Sprintf("rate limit exceeded for key %q", key.Name))
-		return key, nil, req, 0, false, false
+		return key, nil, req, "", false, false
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes))
 	if err != nil {
 		writeProxyError(w, anthropic, http.StatusRequestEntityTooLarge,
 			"body_too_large", "request body too large")
-		return key, nil, req, 0, false, false
+		return key, nil, req, "", false, false
 	}
 	if err := json.Unmarshal(body, &req); err != nil || req.Model == "" {
 		writeProxyError(w, anthropic, http.StatusBadRequest, "invalid_request",
 			"body must be JSON with a model")
-		return key, nil, req, 0, false, false
+		return key, nil, req, "", false, false
 	}
 	if len(key.AllowedModels) > 0 && !modelAllowed(key.AllowedModels, req.Model) {
 		writeProxyError(w, anthropic, http.StatusForbidden, "model_not_allowed",
 			fmt.Sprintf("model %q is not allowed for key %q", req.Model, key.Name))
-		return key, nil, req, 0, false, false
+		return key, nil, req, "", false, false
 	}
 	if !withBudget {
-		return key, body, req, 0, false, true
+		return key, body, req, "", false, true
 	}
 	// Reserve an estimate: ~4 chars/token of request body plus the
 	// requested (or default) output cap, priced at the model's rates.
@@ -320,18 +310,18 @@ func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
 		outTokens = *req.MaxTokens
 	}
 	estimate, priced := s.prices.CostMicro(req.Model, int64(len(body))/4+1, outTokens)
-	reserved, err = s.reserve(r.Context(), key, estimate)
+	reservationID, err = s.reserve(r.Context(), key, estimate)
 	if errors.Is(err, errBudgetExceeded) {
 		writeProxyError(w, anthropic, http.StatusPaymentRequired, "budget_exceeded",
 			fmt.Sprintf("budget exceeded for key %q", key.Name))
-		return key, nil, req, 0, priced, false
+		return key, nil, req, "", priced, false
 	}
 	if err != nil {
 		s.log.Error("reserve", "err", err)
 		writeProxyError(w, anthropic, http.StatusInternalServerError, "internal", "internal error")
-		return key, nil, req, 0, priced, false
+		return key, nil, req, "", priced, false
 	}
-	return key, body, req, reserved, priced, true
+	return key, body, req, reservationID, priced, true
 }
 
 func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
@@ -341,11 +331,11 @@ func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
 			"UPSTREAM_API_KEY is not configured")
 		return
 	}
-	key, body, req, reserved, priced, ok := s.prepareProxy(w, r, false, true)
+	key, body, req, reservationID, priced, ok := s.prepareProxy(w, r, false, true)
 	if !ok {
 		return
 	}
-	defer s.settle(key.ID, reserved)
+	defer s.settle(reservationID)
 
 	upBody := body
 	if req.Stream && s.cfg.InjectStreamUsage {

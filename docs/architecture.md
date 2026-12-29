@@ -22,10 +22,14 @@ dashboard / admin API ───────▶│  auth        │
    the base model), checked before any upstream call.
 4. **Budget reservation** — estimated cost (input ≈ body chars/4,
    output = `max_tokens` or `RESERVE_OUTPUT_TOKENS`, priced per model)
-   is held against the key's remaining daily/monthly budget under a
-   mutex, together with the ledger query, so concurrent requests
-   cannot both pass against the same remaining budget. Exhausted
-   budget → `402` and the upstream is never called.
+   is held against the key's remaining daily/monthly budget in the
+   store (`spendgate_reservations`), atomically with the ledger sum:
+   Postgres serialises the check per key with a transaction-scoped
+   advisory lock, so concurrent requests on different replicas cannot
+   both pass against the same remaining budget. Holds carry an expiry
+   (upstream timeout + margin, min 5m); a replica that dies
+   mid-request frees its budget at expiry instead of wedging the key.
+   Exhausted budget → `402` and the upstream is never called.
 5. **Proxy** — body forwarded unchanged except credentials (provider
    key substituted: Bearer for OpenAI-compatible, `x-api-key` for
    Anthropic, whose `anthropic-version`/`anthropic-beta` headers are
@@ -52,19 +56,20 @@ rounding step and budget sums are exact.
 ## Stores
 
 `store.Store` has two implementations: Postgres (pgx, idempotent DDL
-applied at startup, indexes on `(key_id, created_at)`) and in-memory
-(local dev/tests, data lost on restart). Budget periods are UTC
-calendar month/day, computed from ledger sums — there is no separate
-counter to drift.
+applied at startup under an advisory lock so replicas can start
+together, indexes on `(key_id, created_at)`) and in-memory (local
+dev/tests, data lost on restart; reservations then only span the one
+process). Budget periods are UTC calendar month/day, computed from
+ledger sums plus live reservations — there is no separate counter to
+drift.
 
-## Known limits (v0.1)
+## Known limits
 
-- **Single-replica strict enforcement.** Reservations live in process
-  memory. With multiple replicas sharing Postgres, each replica sees
-  the same ledger but not the others' in-flight reservations, so a key
-  can overshoot by roughly the in-flight estimate per extra replica.
-  Roadmap: Postgres advisory-lock reservations.
-- Rate limits are likewise per-replica.
+- Rate limits are per-replica (budget reservations are not: they are
+  shared via Postgres, see step 4). Budget-alert threshold checks are
+  serialised per replica, so with multiple replicas an alert could in
+  principle double-fire if two requests cross a threshold at the same
+  instant on different replicas; events carry ids for dedup.
 - A request can settle above its reservation if actual output exceeds
   the estimate; the next request is then blocked. Set `max_tokens` on
   clients for tighter bounds.
