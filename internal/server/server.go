@@ -88,6 +88,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/keys", s.admin(s.listKeys))
 	mux.HandleFunc("DELETE /admin/keys/{id}", s.admin(s.revokeKey))
 	mux.HandleFunc("GET /admin/usage", s.admin(s.listUsage))
+	mux.HandleFunc("GET /admin/usage/export", s.admin(s.exportUsage))
 	mux.HandleFunc("GET /admin/summary", s.admin(s.summary))
 	return s.withRequestID(mux)
 }

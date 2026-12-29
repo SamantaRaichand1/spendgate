@@ -62,6 +62,19 @@ func TestPostgresStore(t *testing.T) {
 	if err != nil || len(entries) == 0 || entries[0].KeyName != "pg-test" {
 		t.Fatalf("entries %+v %v", entries, err)
 	}
+	ranged, err := st.UsageInRange(ctx, UsageFilter{
+		KeyID: got.ID, Since: time.Now().Add(-time.Hour),
+		Until: time.Now().Add(time.Hour), Limit: 10,
+	})
+	if err != nil || len(ranged) != 1 || ranged[0].CostMicro != 450 || ranged[0].KeyName != "pg-test" {
+		t.Fatalf("UsageInRange %+v %v", ranged, err)
+	}
+	empty, err := st.UsageInRange(ctx, UsageFilter{
+		KeyID: got.ID, Until: time.Now().Add(-time.Hour), Limit: 10,
+	})
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("UsageInRange empty %+v %v", empty, err)
+	}
 	if err := st.RevokeKey(ctx, got.ID); err != nil {
 		t.Fatal(err)
 	}
