@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.8.0 — 2026-12-30
+
+Per-key IP allowlists: a key may set `allowed_ips` (bare IPs or CIDR
+prefixes, IPv4/IPv6, normalised at creation; admin API, dashboard, or
+the `;`-separated last field of a `SPENDGATE_KEYS` entry). Requests
+from outside the list get `403 ip_not_allowed` in the provider's error
+envelope, checked after auth and before rate limiting/budgeting, on
+both provider routes. Source is the TCP peer by default;
+`TRUST_PROXY_HEADERS=true` trusts the first `X-Forwarded-For` entry
+for deployments behind a proxy that overwrites it. Postgres gains an
+idempotent `allowed_ips` column.
+
+## v0.7.0 — 2026-12-30
+
+Per-key `max_output_tokens` cap (admin API, dashboard, or 5th
+`SPENDGATE_KEYS` field): over-cap or unset output limits are clamped
+before proxying and reserving — Anthropic `max_tokens`, OpenAI the
+client's own field else `max_completion_tokens` — with an
+`X-Spendgate-Max-Output-Tokens` response header when clamped.
+`count_tokens` is never clamped.
+
 ## v0.6.0 — 2026-12-30
 
 Shared rate limits: per-key `rpm` hits moved from process memory into

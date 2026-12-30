@@ -89,7 +89,13 @@ in the store too, so the per-key `rpm` cap is likewise global across
 replicas sharing one Postgres. A key may also set `max_output_tokens`:
 requests asking for more output (or none) are clamped to the cap before
 reaching the provider — visible via the `X-Spendgate-Max-Output-Tokens`
-response header — so one runaway completion cannot blow the budget. See
+response header — so one runaway completion cannot blow the budget.
+A key may also set `allowed_ips` (IPs or CIDR prefixes): requests from
+any other source are refused `403 ip_not_allowed` before rate limiting
+or budgeting, so a leaked key is useless outside its network. The
+source is the TCP peer unless `TRUST_PROXY_HEADERS=true`, which trusts
+the first `X-Forwarded-For` entry — only enable that behind a proxy
+that sets/overwrites the header. See
 [docs/architecture.md](docs/architecture.md).
 
 Unpriced models cost $0 and are flagged `estimated` in the ledger —
@@ -108,7 +114,8 @@ against your provider.
 | `UPSTREAM_BASE_URL` | `https://api.openai.com` | Any OpenAI-compatible base URL |
 | `DATABASE_URL` | — | Postgres DSN; unset = in-memory store |
 | `ADDR` / `PORT` | `:8080` | Listen address |
-| `SPENDGATE_KEYS` | — | Bootstrap keys `name:secret:monthlyUSD:rpm:maxOutputTokens,...` (upserted at startup) |
+| `SPENDGATE_KEYS` | — | Bootstrap keys `name:secret:monthlyUSD:rpm:maxOutputTokens:allowedIPs,...` (`allowedIPs` is `;`-separated, last; upserted at startup) |
+| `TRUST_PROXY_HEADERS` | `false` | Check IP allowlists against first `X-Forwarded-For` entry instead of TCP peer (only behind a trusted proxy) |
 | `PRICING_FILE` / `PRICING_JSON` | — | `{"model":{"input_per_1m":x,"output_per_1m":y}}`, merged over defaults |
 | `MAX_BODY_BYTES` | `10485760` | Request/response body cap |
 | `UPSTREAM_TIMEOUT_SECONDS` | `120` | Upstream client timeout |
@@ -125,7 +132,7 @@ Client (spendgate key as Bearer token or `x-api-key`):
 `POST /v1/messages/count_tokens` (free: no budget, no ledger entry).
 Errors use the called provider's envelope — OpenAI codes
 `budget_exceeded` (402), `rate_limited` (429, with `Retry-After`),
-`model_not_allowed` (403), `invalid_api_key` (401); Anthropic types
+`model_not_allowed` (403), `ip_not_allowed` (403), `invalid_api_key` (401); Anthropic types
 `billing_error` (402), `rate_limit_error`, `permission_error`,
 `authentication_error`. A provider route with no key configured
 returns 503.

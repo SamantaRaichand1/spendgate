@@ -13,7 +13,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -319,6 +321,27 @@ type usage struct {
 	CompletionTokens int64 `json:"completion_tokens"`
 }
 
+// clientIP resolves the address IP allowlists are checked against:
+// the TCP peer, or — only when TRUST_PROXY_HEADERS is set — the first
+// X-Forwarded-For entry. An unparseable result is the zero Addr,
+// which matches no prefix, so allowlisted keys fail closed.
+func (s *Server) clientIP(r *http.Request) netip.Addr {
+	if s.cfg.TrustProxyHeaders {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			first, _, _ := strings.Cut(xff, ",")
+			if addr, err := netip.ParseAddr(strings.TrimSpace(first)); err == nil {
+				return addr.Unmap()
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	addr, _ := netip.ParseAddr(host)
+	return addr.Unmap()
+}
+
 // prepareProxy runs the shared pre-flight for both provider routes:
 // auth, rate limit, body/model validation, model allowlist, and (when
 // withBudget) the budget reservation. On failure it has already
@@ -329,6 +352,11 @@ func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
 	reservationID string, priced, ok bool) {
 	key, ok = s.authenticateAs(w, r, anthropic)
 	if !ok {
+		return key, nil, req, "", false, false
+	}
+	if len(key.AllowedIPs) > 0 && !store.IPAllowed(key.AllowedIPs, s.clientIP(r)) {
+		writeProxyError(w, anthropic, http.StatusForbidden, "ip_not_allowed",
+			fmt.Sprintf("source IP is not allowed for key %q", key.Name))
 		return key, nil, req, "", false, false
 	}
 	allowed, retry, err := s.store.TryRateLimit(r.Context(), key.ID, key.RPM, s.now())
@@ -631,6 +659,7 @@ type createKeyRequest struct {
 	RPM              int      `json:"rpm"`
 	MaxOutputTokens  int64    `json:"max_output_tokens"`
 	AllowedModels    []string `json:"allowed_models"`
+	AllowedIPs       []string `json:"allowed_ips"`
 }
 
 func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
@@ -639,6 +668,12 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		strings.TrimSpace(req.Name) == "" || req.MonthlyBudgetUSD < 0 || req.DailyBudgetUSD < 0 || req.RPM < 0 || req.MaxOutputTokens < 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request",
 			"name is required; budgets, rpm and max_output_tokens must be non-negative")
+		return
+	}
+	allowedIPs, err := store.NormalizeAllowedIPs(req.AllowedIPs)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request",
+			"allowed_ips entries must be IPs or CIDR prefixes")
 		return
 	}
 	secret, err := store.NewSecret()
@@ -651,7 +686,8 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		Prefix: secret[:10], MonthlyBudgetMicro: pricing.USDToMicro(req.MonthlyBudgetUSD),
 		DailyBudgetMicro: pricing.USDToMicro(req.DailyBudgetUSD), RPM: req.RPM,
 		MaxOutputTokens: req.MaxOutputTokens,
-		AllowedModels:   req.AllowedModels, CreatedAt: s.now(),
+		AllowedModels:   req.AllowedModels, AllowedIPs: allowedIPs,
+		CreatedAt: s.now(),
 	}
 	if err := s.store.CreateKey(r.Context(), key); err != nil {
 		s.log.Error("create key", "err", err)

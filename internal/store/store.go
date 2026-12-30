@@ -28,10 +28,14 @@ type Key struct {
 	// MaxOutputTokens caps generated tokens per request; <= 0 means
 	// unlimited. Requests asking for more are clamped to the cap
 	// before reaching the provider.
-	MaxOutputTokens int64     `json:"max_output_tokens"`
-	AllowedModels   []string  `json:"allowed_models,omitempty"`
-	Revoked         bool      `json:"revoked"`
-	CreatedAt       time.Time `json:"created_at"`
+	MaxOutputTokens int64    `json:"max_output_tokens"`
+	AllowedModels   []string `json:"allowed_models,omitempty"`
+	// AllowedIPs restricts which client IPs may use the key, as
+	// normalised CIDR prefixes (see NormalizeAllowedIPs). Empty
+	// means any source IP.
+	AllowedIPs []string  `json:"allowed_ips,omitempty"`
+	Revoked    bool      `json:"revoked"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // Usage is one proxied request's ledger entry.

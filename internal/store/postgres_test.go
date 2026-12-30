@@ -31,13 +31,15 @@ func TestPostgresStore(t *testing.T) {
 	key := Key{ID: NewID("key_"), Name: "pg-test", Hash: HashSecret(secret),
 		Prefix: secret[:10], MonthlyBudgetMicro: 10_000_000, RPM: 60,
 		MaxOutputTokens: 2000,
-		AllowedModels:   []string{"gpt-4o-mini"}, CreatedAt: time.Now()}
+		AllowedModels:   []string{"gpt-4o-mini"},
+		AllowedIPs:      []string{"203.0.113.0/24"}, CreatedAt: time.Now()}
 	if err := st.CreateKey(ctx, key); err != nil {
 		t.Fatal(err)
 	}
 	got, err := st.GetKeyByHash(ctx, key.Hash)
 	if err != nil || got.Name != "pg-test" || len(got.AllowedModels) != 1 ||
-		got.MaxOutputTokens != 2000 {
+		got.MaxOutputTokens != 2000 || len(got.AllowedIPs) != 1 ||
+		got.AllowedIPs[0] != "203.0.113.0/24" {
 		t.Fatalf("get key: %+v %v", got, err)
 	}
 	// Upsert updates budget without changing identity.

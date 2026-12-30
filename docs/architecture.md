@@ -17,14 +17,21 @@ dashboard / admin API ───────▶│  auth        │
 
 1. **Auth** — the client secret is SHA-256 hashed and looked up;
    revoked/unknown keys get 401. Plaintext secrets are never stored.
-2. **Rate limit** — per-key sliding 60s window (`rpm`, 0 = unlimited).
+2. **IP allowlist** — when the key sets `allowed_ips` (normalised CIDR
+   prefixes; bare IPs become /32 or /128), the client address must fall
+   inside one, else `403 ip_not_allowed` before rate limiting. The
+   address is the TCP peer; with `TRUST_PROXY_HEADERS=true` it is the
+   first `X-Forwarded-For` entry (only safe behind a proxy that
+   overwrites that header — otherwise clients spoof it). Unparseable
+   addresses match nothing, so allowlisted keys fail closed.
+3. **Rate limit** — per-key sliding 60s window (`rpm`, 0 = unlimited).
    Hits are recorded in the store (`spendgate_rate_hits` with Postgres,
    count-and-record serialised per key by advisory lock), so the cap
    is global across replicas; expired hits are pruned per key on each
    check. Hits are stamped with the serving replica's clock — keep
    replica clocks NTP-synced. A store error fails closed (`500`), as
    with budget reservations.
-3. **Model allowlist** — exact or prefix match (dated snapshots inherit
+4. **Model allowlist** — exact or prefix match (dated snapshots inherit
    the base model), checked before any upstream call.
    **Output cap** — when the key sets `max_output_tokens`, an over-cap
    or unset output limit is rewritten to the cap (`max_tokens` for
@@ -34,7 +41,7 @@ dashboard / admin API ───────▶│  auth        │
    default `max_tokens` working; the response carries
    `X-Spendgate-Max-Output-Tokens` when a clamp happened.
    `count_tokens` is never clamped.
-4. **Budget reservation** — estimated cost (input ≈ body chars/4,
+5. **Budget reservation** — estimated cost (input ≈ body chars/4,
    output = `max_tokens` or `RESERVE_OUTPUT_TOKENS`, priced per model)
    is held against the key's remaining daily/monthly budget in the
    store (`spendgate_reservations`), atomically with the ledger sum:

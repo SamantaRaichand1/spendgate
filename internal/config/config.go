@@ -37,6 +37,11 @@ type Config struct {
 	AlertWebhookURL    string
 	AlertWebhookSecret string
 	AlertThresholds    []int
+	// TrustProxyHeaders makes per-key IP allowlists evaluate the
+	// first X-Forwarded-For entry instead of the TCP peer. Only
+	// enable behind a proxy that sets/overwrites that header;
+	// otherwise clients can spoof their source IP.
+	TrustProxyHeaders bool
 }
 
 func FromEnv() (Config, error) {
@@ -91,6 +96,11 @@ func FromEnv() (Config, error) {
 			return c, err
 		}
 		c.AlertThresholds = thresholds
+	}
+	if v := os.Getenv("TRUST_PROXY_HEADERS"); v != "" {
+		if c.TrustProxyHeaders, err = strconv.ParseBool(v); err != nil {
+			return c, fmt.Errorf("TRUST_PROXY_HEADERS must be true or false")
+		}
 	}
 	if c.AlertWebhookURL != "" {
 		u, err := url.Parse(c.AlertWebhookURL)
