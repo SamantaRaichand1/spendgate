@@ -61,6 +61,7 @@
       <input id="k-monthly" type="number" min="0" step="0.01" placeholder="Monthly budget USD (0 = unlimited)">
       <input id="k-daily" type="number" min="0" step="0.01" placeholder="Daily budget USD (optional)">
       <input id="k-rpm" type="number" min="0" step="1" placeholder="Requests/min (optional)">
+      <input id="k-maxout" type="number" min="0" step="1" placeholder="Max output tokens/request (optional)">
       <input id="k-models" placeholder="Allowed models, comma-separated (optional)">
       <button type="submit">Create</button>
     </form>
@@ -98,7 +99,7 @@ async function load() {
   $("keys").innerHTML = s.keys.map(k => {
     const budget = k.monthly_budget_micro_usd / 1e6;
     const pct = budget > 0 ? Math.min(100, 100 * k.monthly_spent_usd / budget) : 0;
-    return `<tr><td><strong>${esc(k.name)}</strong><br><span class="muted mono">${esc(k.prefix)}…${k.revoked ? " · revoked" : ""}</span></td>
+    return `<tr><td><strong>${esc(k.name)}</strong><br><span class="muted mono">${esc(k.prefix)}…${k.revoked ? " · revoked" : ""}${k.max_output_tokens > 0 ? " · ≤" + k.max_output_tokens + " out tok" : ""}</span></td>
       <td>${usd(k.monthly_spent_usd)}${budget > 0 ? " / " + usd(budget) : ""}${budget > 0 ? `<div class="bar ${pct >= 100 ? "over" : ""}"><i style="width:${pct}%"></i></div>` : ""}</td>
       <td>${usd(k.daily_spent_usd)}</td><td>${k.requests_this_month}</td>
       <td>${k.revoked ? "" : `<button class="ghost" data-revoke="${esc(k.id)}">Revoke</button>`}</td></tr>`;
@@ -132,6 +133,7 @@ $("create-form").onsubmit = async e => {
       monthly_budget_usd: Number($("k-monthly").value || 0),
       daily_budget_usd: Number($("k-daily").value || 0),
       rpm: Number($("k-rpm").value || 0),
+      max_output_tokens: Number($("k-maxout").value || 0),
       allowed_models: models }) });
     $("secret").textContent = "New secret (shown once): " + r.secret;
     e.target.reset(); load();

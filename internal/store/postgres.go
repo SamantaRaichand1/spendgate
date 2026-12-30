@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS spendgate_keys (
   monthly_budget_micro BIGINT NOT NULL DEFAULT 0,
   daily_budget_micro BIGINT NOT NULL DEFAULT 0,
   rpm INT NOT NULL DEFAULT 0,
+  max_output_tokens BIGINT NOT NULL DEFAULT 0,
   allowed_models TEXT[] NOT NULL DEFAULT '{}',
   revoked BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL
@@ -55,6 +56,8 @@ CREATE TABLE IF NOT EXISTS spendgate_rate_hits (
 );
 CREATE INDEX IF NOT EXISTS spendgate_rate_hits_key_time
   ON spendgate_rate_hits (key_id, hit_at);
+ALTER TABLE spendgate_keys
+  ADD COLUMN IF NOT EXISTS max_output_tokens BIGINT NOT NULL DEFAULT 0;
 `
 
 // Postgres is the durable Store. Migrations are idempotent DDL applied
@@ -92,12 +95,13 @@ func NewPostgres(ctx context.Context, url string) (*Postgres, error) {
 }
 
 const keyCols = `id, name, hash, prefix, monthly_budget_micro, daily_budget_micro,
-	rpm, allowed_models, revoked, created_at`
+	rpm, max_output_tokens, allowed_models, revoked, created_at`
 
 func scanKey(row pgx.Row) (Key, error) {
 	var k Key
 	err := row.Scan(&k.ID, &k.Name, &k.Hash, &k.Prefix, &k.MonthlyBudgetMicro,
-		&k.DailyBudgetMicro, &k.RPM, &k.AllowedModels, &k.Revoked, &k.CreatedAt)
+		&k.DailyBudgetMicro, &k.RPM, &k.MaxOutputTokens, &k.AllowedModels,
+		&k.Revoked, &k.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Key{}, ErrNotFound
 	}
@@ -106,21 +110,22 @@ func scanKey(row pgx.Row) (Key, error) {
 
 func (p *Postgres) CreateKey(ctx context.Context, k Key) error {
 	_, err := p.pool.Exec(ctx, `INSERT INTO spendgate_keys (`+keyCols+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
 		k.ID, k.Name, k.Hash, k.Prefix, k.MonthlyBudgetMicro, k.DailyBudgetMicro,
-		k.RPM, nonNil(k.AllowedModels), k.Revoked, k.CreatedAt)
+		k.RPM, k.MaxOutputTokens, nonNil(k.AllowedModels), k.Revoked, k.CreatedAt)
 	return err
 }
 
 func (p *Postgres) UpsertKeyByHash(ctx context.Context, k Key) error {
 	_, err := p.pool.Exec(ctx, `INSERT INTO spendgate_keys (`+keyCols+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 		ON CONFLICT (hash) DO UPDATE SET name=EXCLUDED.name, prefix=EXCLUDED.prefix,
 		  monthly_budget_micro=EXCLUDED.monthly_budget_micro,
 		  daily_budget_micro=EXCLUDED.daily_budget_micro, rpm=EXCLUDED.rpm,
+		  max_output_tokens=EXCLUDED.max_output_tokens,
 		  allowed_models=EXCLUDED.allowed_models`,
 		k.ID, k.Name, k.Hash, k.Prefix, k.MonthlyBudgetMicro, k.DailyBudgetMicro,
-		k.RPM, nonNil(k.AllowedModels), k.Revoked, k.CreatedAt)
+		k.RPM, k.MaxOutputTokens, nonNil(k.AllowedModels), k.Revoked, k.CreatedAt)
 	return err
 }
 

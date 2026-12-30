@@ -18,16 +18,20 @@ var ErrNotFound = errors.New("not found")
 // Key is a spendgate client API key. Only the SHA-256 hash of the secret
 // is stored; the plaintext is shown once at creation.
 type Key struct {
-	ID                 string    `json:"id"`
-	Name               string    `json:"name"`
-	Hash               string    `json:"-"`
-	Prefix             string    `json:"prefix"`
-	MonthlyBudgetMicro int64     `json:"monthly_budget_micro_usd"`
-	DailyBudgetMicro   int64     `json:"daily_budget_micro_usd"`
-	RPM                int       `json:"rpm"`
-	AllowedModels      []string  `json:"allowed_models,omitempty"`
-	Revoked            bool      `json:"revoked"`
-	CreatedAt          time.Time `json:"created_at"`
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	Hash               string `json:"-"`
+	Prefix             string `json:"prefix"`
+	MonthlyBudgetMicro int64  `json:"monthly_budget_micro_usd"`
+	DailyBudgetMicro   int64  `json:"daily_budget_micro_usd"`
+	RPM                int    `json:"rpm"`
+	// MaxOutputTokens caps generated tokens per request; <= 0 means
+	// unlimited. Requests asking for more are clamped to the cap
+	// before reaching the provider.
+	MaxOutputTokens int64     `json:"max_output_tokens"`
+	AllowedModels   []string  `json:"allowed_models,omitempty"`
+	Revoked         bool      `json:"revoked"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // Usage is one proxied request's ledger entry.
