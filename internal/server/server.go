@@ -252,10 +252,66 @@ func (s *Server) settle(reservationID string) {
 // --- proxy ---
 
 type chatRequest struct {
-	Model     string          `json:"model"`
-	Stream    bool            `json:"stream"`
-	MaxTokens *int64          `json:"max_tokens"`
-	Messages  json.RawMessage `json:"messages"`
+	Model     string `json:"model"`
+	Stream    bool   `json:"stream"`
+	MaxTokens *int64 `json:"max_tokens"`
+	// MaxCompletionTokens is OpenAI's newer name for the output cap;
+	// when both are present it wins, matching provider behaviour.
+	MaxCompletionTokens *int64          `json:"max_completion_tokens"`
+	Messages            json.RawMessage `json:"messages"`
+}
+
+// requestedOutputTokens returns the client's output cap, or 0 when
+// unset/invalid.
+func (r chatRequest) requestedOutputTokens() int64 {
+	if r.MaxCompletionTokens != nil && *r.MaxCompletionTokens > 0 {
+		return *r.MaxCompletionTokens
+	}
+	if r.MaxTokens != nil && *r.MaxTokens > 0 {
+		return *r.MaxTokens
+	}
+	return 0
+}
+
+// clampOutputTokens rewrites body so the provider generates at most
+// cap tokens: an over-cap request is lowered, and a request with no
+// cap gets one injected. The field written is the one the provider
+// honours — max_tokens for Anthropic; for OpenAI the field the
+// client already used, else max_completion_tokens. Other fields are
+// preserved byte-for-byte via RawMessage. Returns body unchanged on
+// any parse failure (prepareProxy already validated the JSON, so
+// this is defensive only).
+func clampOutputTokens(body []byte, anthropic bool, req chatRequest, cap int64) []byte {
+	field := "max_completion_tokens"
+	switch {
+	case anthropic:
+		field = "max_tokens"
+	case req.MaxCompletionTokens == nil && req.MaxTokens != nil:
+		field = "max_tokens"
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return body
+	}
+	raw, err := json.Marshal(cap)
+	if err != nil {
+		return body
+	}
+	fields[field] = raw
+	// A stale second cap field could still bind (or confuse) the
+	// provider; drop the OpenAI alias we did not write.
+	if !anthropic {
+		if field == "max_completion_tokens" {
+			delete(fields, "max_tokens")
+		} else {
+			delete(fields, "max_completion_tokens")
+		}
+	}
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 type usage struct {
@@ -308,11 +364,26 @@ func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
 	if !withBudget {
 		return key, body, req, "", false, true
 	}
+	// Enforce the key's per-request output cap before reserving, so
+	// the reservation prices what the provider can actually generate.
+	// Clamping (not rejecting) keeps clients that default to a huge
+	// max_tokens working; the header makes the clamp visible.
+	if key.MaxOutputTokens > 0 {
+		if req.requestedOutputTokens() == 0 ||
+			req.requestedOutputTokens() > key.MaxOutputTokens {
+			body = clampOutputTokens(body, anthropic, req, key.MaxOutputTokens)
+			w.Header().Set("X-Spendgate-Max-Output-Tokens",
+				strconv.FormatInt(key.MaxOutputTokens, 10))
+		}
+	}
 	// Reserve an estimate: ~4 chars/token of request body plus the
 	// requested (or default) output cap, priced at the model's rates.
 	outTokens := s.cfg.ReserveOutputTokens
-	if req.MaxTokens != nil && *req.MaxTokens > 0 {
-		outTokens = *req.MaxTokens
+	if requested := req.requestedOutputTokens(); requested > 0 {
+		outTokens = requested
+	}
+	if key.MaxOutputTokens > 0 && key.MaxOutputTokens < outTokens {
+		outTokens = key.MaxOutputTokens
 	}
 	estimate, priced := s.prices.CostMicro(req.Model, int64(len(body))/4+1, outTokens)
 	reservationID, err = s.reserve(r.Context(), key, estimate)
@@ -558,15 +629,16 @@ type createKeyRequest struct {
 	MonthlyBudgetUSD float64  `json:"monthly_budget_usd"`
 	DailyBudgetUSD   float64  `json:"daily_budget_usd"`
 	RPM              int      `json:"rpm"`
+	MaxOutputTokens  int64    `json:"max_output_tokens"`
 	AllowedModels    []string `json:"allowed_models"`
 }
 
 func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 	var req createKeyRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil ||
-		strings.TrimSpace(req.Name) == "" || req.MonthlyBudgetUSD < 0 || req.DailyBudgetUSD < 0 || req.RPM < 0 {
+		strings.TrimSpace(req.Name) == "" || req.MonthlyBudgetUSD < 0 || req.DailyBudgetUSD < 0 || req.RPM < 0 || req.MaxOutputTokens < 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request",
-			"name is required; budgets and rpm must be non-negative")
+			"name is required; budgets, rpm and max_output_tokens must be non-negative")
 		return
 	}
 	secret, err := store.NewSecret()
@@ -578,7 +650,8 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		ID: store.NewID("key_"), Name: req.Name, Hash: store.HashSecret(secret),
 		Prefix: secret[:10], MonthlyBudgetMicro: pricing.USDToMicro(req.MonthlyBudgetUSD),
 		DailyBudgetMicro: pricing.USDToMicro(req.DailyBudgetUSD), RPM: req.RPM,
-		AllowedModels: req.AllowedModels, CreatedAt: s.now(),
+		MaxOutputTokens: req.MaxOutputTokens,
+		AllowedModels:   req.AllowedModels, CreatedAt: s.now(),
 	}
 	if err := s.store.CreateKey(r.Context(), key); err != nil {
 		s.log.Error("create key", "err", err)

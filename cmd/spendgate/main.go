@@ -106,15 +106,16 @@ func run(log *slog.Logger) error {
 }
 
 // bootstrapKeys parses SPENDGATE_KEYS entries of the form
-// name:secret:monthlyBudgetUSD:rpm separated by commas, e.g.
-// "ci:sg-abc...:50:60,dev:sg-def...:10:0". Budget and rpm may be
-// omitted. Keys are upserted by secret hash, so restarts are safe and
-// budget changes in the env take effect.
+// name:secret:monthlyBudgetUSD:rpm:maxOutputTokens separated by
+// commas, e.g. "ci:sg-abc...:50:60:2000,dev:sg-def...:10:0".
+// Budget, rpm and maxOutputTokens may be omitted. Keys are upserted
+// by secret hash, so restarts are safe and budget changes in the env
+// take effect.
 func bootstrapKeys(ctx context.Context, st store.Store, spec string) error {
 	for _, entry := range strings.Split(spec, ",") {
 		parts := strings.Split(strings.TrimSpace(entry), ":")
 		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
-			return fmt.Errorf("SPENDGATE_KEYS entry %q must be name:secret[:budgetUSD[:rpm]]", entry)
+			return fmt.Errorf("SPENDGATE_KEYS entry %q must be name:secret[:budgetUSD[:rpm[:maxOutputTokens]]]", entry)
 		}
 		key := store.Key{
 			ID: store.NewID("key_"), Name: parts[0],
@@ -138,6 +139,13 @@ func bootstrapKeys(ctx context.Context, st store.Store, spec string) error {
 				return fmt.Errorf("SPENDGATE_KEYS entry %q: invalid rpm", entry)
 			}
 			key.RPM = rpm
+		}
+		if len(parts) > 4 && parts[4] != "" {
+			maxOut, err := strconv.ParseInt(parts[4], 10, 64)
+			if err != nil || maxOut < 0 {
+				return fmt.Errorf("SPENDGATE_KEYS entry %q: invalid maxOutputTokens", entry)
+			}
+			key.MaxOutputTokens = maxOut
 		}
 		if err := st.UpsertKeyByHash(ctx, key); err != nil {
 			return fmt.Errorf("bootstrap key %q: %w", parts[0], err)

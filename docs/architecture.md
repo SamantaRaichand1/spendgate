@@ -26,6 +26,14 @@ dashboard / admin API ───────▶│  auth        │
    with budget reservations.
 3. **Model allowlist** — exact or prefix match (dated snapshots inherit
    the base model), checked before any upstream call.
+   **Output cap** — when the key sets `max_output_tokens`, an over-cap
+   or unset output limit is rewritten to the cap (`max_tokens` for
+   Anthropic; the client's own field, else `max_completion_tokens`, for
+   OpenAI) before reserving, so the reservation prices the true maximum
+   generation. Clamping rather than rejecting keeps clients with huge
+   default `max_tokens` working; the response carries
+   `X-Spendgate-Max-Output-Tokens` when a clamp happened.
+   `count_tokens` is never clamped.
 4. **Budget reservation** — estimated cost (input ≈ body chars/4,
    output = `max_tokens` or `RESERVE_OUTPUT_TOKENS`, priced per model)
    is held against the key's remaining daily/monthly budget in the

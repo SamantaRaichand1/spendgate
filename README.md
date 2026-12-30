@@ -86,7 +86,10 @@ with Postgres, the budget check is serialised per key with an advisory
 lock, so strict enforcement holds across replicas sharing one database
 (holds expire if a replica dies mid-request). Rate-limit hits live
 in the store too, so the per-key `rpm` cap is likewise global across
-replicas sharing one Postgres. See
+replicas sharing one Postgres. A key may also set `max_output_tokens`:
+requests asking for more output (or none) are clamped to the cap before
+reaching the provider — visible via the `X-Spendgate-Max-Output-Tokens`
+response header — so one runaway completion cannot blow the budget. See
 [docs/architecture.md](docs/architecture.md).
 
 Unpriced models cost $0 and are flagged `estimated` in the ledger —
@@ -105,7 +108,7 @@ against your provider.
 | `UPSTREAM_BASE_URL` | `https://api.openai.com` | Any OpenAI-compatible base URL |
 | `DATABASE_URL` | — | Postgres DSN; unset = in-memory store |
 | `ADDR` / `PORT` | `:8080` | Listen address |
-| `SPENDGATE_KEYS` | — | Bootstrap keys `name:secret:monthlyUSD:rpm,...` (upserted at startup) |
+| `SPENDGATE_KEYS` | — | Bootstrap keys `name:secret:monthlyUSD:rpm:maxOutputTokens,...` (upserted at startup) |
 | `PRICING_FILE` / `PRICING_JSON` | — | `{"model":{"input_per_1m":x,"output_per_1m":y}}`, merged over defaults |
 | `MAX_BODY_BYTES` | `10485760` | Request/response body cap |
 | `UPSTREAM_TIMEOUT_SECONDS` | `120` | Upstream client timeout |
