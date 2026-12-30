@@ -173,6 +173,10 @@ func (s *Server) authenticateAs(w http.ResponseWriter, r *http.Request, anthropi
 		writeProxyError(w, anthropic, http.StatusUnauthorized, "key_revoked", "API key revoked")
 		return store.Key{}, false
 	}
+	if key.Expired(s.now()) {
+		writeProxyError(w, anthropic, http.StatusUnauthorized, "key_expired", "API key expired")
+		return store.Key{}, false
+	}
 	return key, true
 }
 
@@ -660,6 +664,9 @@ type createKeyRequest struct {
 	MaxOutputTokens  int64    `json:"max_output_tokens"`
 	AllowedModels    []string `json:"allowed_models"`
 	AllowedIPs       []string `json:"allowed_ips"`
+	// ExpiresAt is an optional RFC 3339 timestamp after which the
+	// key stops authenticating. Omit for a key that never expires.
+	ExpiresAt *time.Time `json:"expires_at"`
 }
 
 func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
@@ -676,6 +683,13 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 			"allowed_ips entries must be IPs or CIDR prefixes")
 		return
 	}
+	if req.ExpiresAt != nil && !req.ExpiresAt.After(s.now()) {
+		// An already-expired key is almost always a timezone slip;
+		// reject it instead of issuing a key that can never work.
+		writeError(w, http.StatusBadRequest, "invalid_request",
+			"expires_at must be in the future")
+		return
+	}
 	secret, err := store.NewSecret()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "internal error")
@@ -687,6 +701,7 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		DailyBudgetMicro: pricing.USDToMicro(req.DailyBudgetUSD), RPM: req.RPM,
 		MaxOutputTokens: req.MaxOutputTokens,
 		AllowedModels:   req.AllowedModels, AllowedIPs: allowedIPs,
+		ExpiresAt: req.ExpiresAt,
 		CreatedAt: s.now(),
 	}
 	if err := s.store.CreateKey(r.Context(), key); err != nil {

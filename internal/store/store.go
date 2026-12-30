@@ -33,9 +33,17 @@ type Key struct {
 	// AllowedIPs restricts which client IPs may use the key, as
 	// normalised CIDR prefixes (see NormalizeAllowedIPs). Empty
 	// means any source IP.
-	AllowedIPs []string  `json:"allowed_ips,omitempty"`
-	Revoked    bool      `json:"revoked"`
-	CreatedAt  time.Time `json:"created_at"`
+	AllowedIPs []string `json:"allowed_ips,omitempty"`
+	// ExpiresAt, when set, is when the key stops authenticating
+	// (401 key_expired). Nil means the key never expires.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	Revoked   bool       `json:"revoked"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
+// Expired reports whether the key has an expiry at or before now.
+func (k Key) Expired(now time.Time) bool {
+	return k.ExpiresAt != nil && !k.ExpiresAt.After(now)
 }
 
 // Usage is one proxied request's ledger entry.
@@ -185,6 +193,11 @@ func (m *Memory) UpsertKeyByHash(ctx context.Context, k Key) error {
 	if id, ok := m.byHsh[k.Hash]; ok {
 		existing := m.keys[id]
 		k.ID, k.CreatedAt, k.Revoked = existing.ID, existing.CreatedAt, existing.Revoked
+		if k.ExpiresAt == nil {
+			// Bootstrap upserts carry no expiry; keep one set via
+			// the admin API instead of wiping it on restart.
+			k.ExpiresAt = existing.ExpiresAt
+		}
 		m.keys[id] = k
 		m.mu.Unlock()
 		return nil
