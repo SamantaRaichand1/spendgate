@@ -106,16 +106,19 @@ func run(log *slog.Logger) error {
 }
 
 // bootstrapKeys parses SPENDGATE_KEYS entries of the form
-// name:secret:monthlyBudgetUSD:rpm:maxOutputTokens separated by
-// commas, e.g. "ci:sg-abc...:50:60:2000,dev:sg-def...:10:0".
-// Budget, rpm and maxOutputTokens may be omitted. Keys are upserted
+// name:secret:monthlyBudgetUSD:rpm:maxOutputTokens:allowedIPs
+// separated by commas, e.g. "ci:sg-abc...:50:60:2000:203.0.113.0/24".
+// allowedIPs is last and ';'-separated because IPv6 entries contain
+// ':' themselves; everything after the 5th field is rejoined.
+// Budget, rpm, maxOutputTokens and allowedIPs may be omitted (leave
+// a field empty to skip it). Keys are upserted
 // by secret hash, so restarts are safe and budget changes in the env
 // take effect.
 func bootstrapKeys(ctx context.Context, st store.Store, spec string) error {
 	for _, entry := range strings.Split(spec, ",") {
 		parts := strings.Split(strings.TrimSpace(entry), ":")
 		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
-			return fmt.Errorf("SPENDGATE_KEYS entry %q must be name:secret[:budgetUSD[:rpm[:maxOutputTokens]]]", entry)
+			return fmt.Errorf("SPENDGATE_KEYS entry %q must be name:secret[:budgetUSD[:rpm[:maxOutputTokens[:allowedIPs]]]]", entry)
 		}
 		key := store.Key{
 			ID: store.NewID("key_"), Name: parts[0],
@@ -146,6 +149,14 @@ func bootstrapKeys(ctx context.Context, st store.Store, spec string) error {
 				return fmt.Errorf("SPENDGATE_KEYS entry %q: invalid maxOutputTokens", entry)
 			}
 			key.MaxOutputTokens = maxOut
+		}
+		if len(parts) > 5 {
+			ips, err := store.NormalizeAllowedIPs(
+				strings.Split(strings.Join(parts[5:], ":"), ";"))
+			if err != nil {
+				return fmt.Errorf("SPENDGATE_KEYS entry %q: invalid allowedIPs", entry)
+			}
+			key.AllowedIPs = ips
 		}
 		if err := st.UpsertKeyByHash(ctx, key); err != nil {
 			return fmt.Errorf("bootstrap key %q: %w", parts[0], err)
