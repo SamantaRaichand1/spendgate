@@ -84,8 +84,10 @@ reservation (output longer than estimated); subsequent requests are
 then blocked until the period resets. Reservations live in the store:
 with Postgres, the budget check is serialised per key with an advisory
 lock, so strict enforcement holds across replicas sharing one database
-(holds expire if a replica dies mid-request). Rate limits remain
-per-replica. See [docs/architecture.md](docs/architecture.md).
+(holds expire if a replica dies mid-request). Rate-limit hits live
+in the store too, so the per-key `rpm` cap is likewise global across
+replicas sharing one Postgres. See
+[docs/architecture.md](docs/architecture.md).
 
 Unpriced models cost $0 and are flagged `estimated` in the ledger —
 configure prices for every model you allow. Built-in prices cover a
@@ -172,7 +174,6 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=d
 
 ## Roadmap
 
-Multi-replica reservations (Postgres advisory locks), per-key
-max-tokens caps.
+Per-key max-tokens caps.
 
 MIT licensed. Built with AI assistance.
