@@ -64,6 +64,7 @@
       <input id="k-maxout" type="number" min="0" step="1" placeholder="Max output tokens/request (optional)">
       <input id="k-models" placeholder="Allowed models, comma-separated (optional)">
       <input id="k-ips" placeholder="Allowed IPs/CIDRs, comma-separated (optional)">
+      <label class="muted">Expires (optional) <input id="k-expires" type="datetime-local"></label>
       <button type="submit">Create</button>
     </form>
     <p id="secret" class="mono" role="status"></p>
@@ -100,7 +101,7 @@ async function load() {
   $("keys").innerHTML = s.keys.map(k => {
     const budget = k.monthly_budget_micro_usd / 1e6;
     const pct = budget > 0 ? Math.min(100, 100 * k.monthly_spent_usd / budget) : 0;
-    return `<tr><td><strong>${esc(k.name)}</strong><br><span class="muted mono">${esc(k.prefix)}…${k.revoked ? " · revoked" : ""}${k.max_output_tokens > 0 ? " · ≤" + k.max_output_tokens + " out tok" : ""}${k.allowed_ips && k.allowed_ips.length ? " · IPs " + esc(k.allowed_ips.join(", ")) : ""}</span></td>
+    return `<tr><td><strong>${esc(k.name)}</strong><br><span class="muted mono">${esc(k.prefix)}…${k.revoked ? " · revoked" : ""}${k.max_output_tokens > 0 ? " · ≤" + k.max_output_tokens + " out tok" : ""}${k.allowed_ips && k.allowed_ips.length ? " · IPs " + esc(k.allowed_ips.join(", ")) : ""}${k.expires_at ? (new Date(k.expires_at) <= new Date() ? " · expired " : " · expires ") + esc(new Date(k.expires_at).toLocaleString()) : ""}</span></td>
       <td>${usd(k.monthly_spent_usd)}${budget > 0 ? " / " + usd(budget) : ""}${budget > 0 ? `<div class="bar ${pct >= 100 ? "over" : ""}"><i style="width:${pct}%"></i></div>` : ""}</td>
       <td>${usd(k.daily_spent_usd)}</td><td>${k.requests_this_month}</td>
       <td>${k.revoked ? "" : `<button class="ghost" data-revoke="${esc(k.id)}">Revoke</button>`}</td></tr>`;
@@ -136,7 +137,8 @@ $("create-form").onsubmit = async e => {
       daily_budget_usd: Number($("k-daily").value || 0),
       rpm: Number($("k-rpm").value || 0),
       max_output_tokens: Number($("k-maxout").value || 0),
-      allowed_models: models, allowed_ips: ips }) });
+      allowed_models: models, allowed_ips: ips,
+      expires_at: $("k-expires").value ? new Date($("k-expires").value).toISOString() : undefined }) });
     $("secret").textContent = "New secret (shown once): " + r.secret;
     e.target.reset(); load();
   } catch (err) { $("secret").textContent = err.message; }

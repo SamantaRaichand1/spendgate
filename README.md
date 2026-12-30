@@ -95,7 +95,13 @@ any other source are refused `403 ip_not_allowed` before rate limiting
 or budgeting, so a leaked key is useless outside its network. The
 source is the TCP peer unless `TRUST_PROXY_HEADERS=true`, which trusts
 the first `X-Forwarded-For` entry — only enable that behind a proxy
-that sets/overwrites the header. See
+that sets/overwrites the header. A key may also set `expires_at`
+(RFC 3339, admin API or dashboard) for short-lived credentials — CI
+jobs, contractors, eval runs: after that instant it stops
+authenticating with `401 key_expired` on both provider routes, no
+revocation step needed. Creating a key with a past `expires_at` is
+rejected. Bootstrap (`SPENDGATE_KEYS`) keys carry no expiry, and a
+restart re-upsert preserves an expiry set via the admin API. See
 [docs/architecture.md](docs/architecture.md).
 
 Unpriced models cost $0 and are flagged `estimated` in the ledger —

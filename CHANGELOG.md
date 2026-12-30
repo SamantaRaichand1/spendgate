@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.9.0 — 2026-12-31
+
+Per-key expiry: a key may set `expires_at` (RFC 3339) via the admin
+API or dashboard for short-lived credentials. After that instant it
+stops authenticating with `401 key_expired` in the provider's error
+envelope, on both provider routes. A past `expires_at` at creation
+is rejected (`400`) rather than issuing a key that can never work.
+Bootstrap `SPENDGATE_KEYS` entries carry no expiry, and their
+restart re-upsert preserves an expiry set via the admin API (memory
+and Postgres). Postgres gains an idempotent `expires_at` column.
+
 ## v0.8.0 — 2026-12-30
 
 Per-key IP allowlists: a key may set `allowed_ips` (bare IPs or CIDR

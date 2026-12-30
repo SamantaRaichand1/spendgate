@@ -16,7 +16,9 @@ dashboard / admin API ───────▶│  auth        │
 ## Request path
 
 1. **Auth** — the client secret is SHA-256 hashed and looked up;
-   revoked/unknown keys get 401. Plaintext secrets are never stored.
+   unknown/revoked keys get 401, as do keys past their optional
+   `expires_at` (`401 key_expired`). Plaintext secrets are never
+   stored.
 2. **IP allowlist** — when the key sets `allowed_ips` (normalised CIDR
    prefixes; bare IPs become /32 or /128), the client address must fall
    inside one, else `403 ip_not_allowed` before rate limiting. The

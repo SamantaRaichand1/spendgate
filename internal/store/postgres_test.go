@@ -28,29 +28,37 @@ func TestPostgresStore(t *testing.T) {
 	st2.Close()
 
 	secret, _ := NewSecret()
+	expiry := time.Now().Add(24 * time.Hour).Truncate(time.Second)
 	key := Key{ID: NewID("key_"), Name: "pg-test", Hash: HashSecret(secret),
 		Prefix: secret[:10], MonthlyBudgetMicro: 10_000_000, RPM: 60,
 		MaxOutputTokens: 2000,
 		AllowedModels:   []string{"gpt-4o-mini"},
-		AllowedIPs:      []string{"203.0.113.0/24"}, CreatedAt: time.Now()}
+		AllowedIPs:      []string{"203.0.113.0/24"},
+		ExpiresAt:       &expiry, CreatedAt: time.Now()}
 	if err := st.CreateKey(ctx, key); err != nil {
 		t.Fatal(err)
 	}
 	got, err := st.GetKeyByHash(ctx, key.Hash)
 	if err != nil || got.Name != "pg-test" || len(got.AllowedModels) != 1 ||
 		got.MaxOutputTokens != 2000 || len(got.AllowedIPs) != 1 ||
-		got.AllowedIPs[0] != "203.0.113.0/24" {
+		got.AllowedIPs[0] != "203.0.113.0/24" ||
+		got.ExpiresAt == nil || !got.ExpiresAt.Equal(expiry) {
 		t.Fatalf("get key: %+v %v", got, err)
 	}
-	// Upsert updates budget without changing identity.
+	// Upsert updates budget without changing identity, and a
+	// bootstrap upsert carrying no expiry preserves the stored one.
 	key.MonthlyBudgetMicro = 20_000_000
 	key.ID = NewID("key_")
+	key.ExpiresAt = nil
 	if err := st.UpsertKeyByHash(ctx, key); err != nil {
 		t.Fatal(err)
 	}
 	got, _ = st.GetKeyByHash(ctx, key.Hash)
 	if got.MonthlyBudgetMicro != 20_000_000 {
 		t.Fatalf("upsert budget = %d", got.MonthlyBudgetMicro)
+	}
+	if got.ExpiresAt == nil || !got.ExpiresAt.Equal(expiry) {
+		t.Fatalf("expiry after bootstrap upsert = %v, want %v", got.ExpiresAt, expiry)
 	}
 	if err := st.RecordUsage(ctx, Usage{
 		ID: NewID("use_"), RequestID: "req_1", KeyID: got.ID, Model: "gpt-4o-mini",
