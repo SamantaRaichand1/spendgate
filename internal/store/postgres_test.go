@@ -153,4 +153,48 @@ func TestPostgresStore(t *testing.T) {
 	if _, ok, err := replica.TryReserve(ctx, reserveReq(got.ID, 50_000, 1_000_000, 0, now)); err != nil || !ok {
 		t.Fatalf("reserve past expired hold: ok=%v err=%v", ok, err)
 	}
+
+	// Shared rate limits: 50 concurrent hits split across the two
+	// replicas against rpm=10 must admit exactly 10 in total — the
+	// per-key advisory lock serialises the count-and-record.
+	rateNow := time.Now()
+	allowed := make(chan bool, 50)
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			st := st
+			if i%2 == 1 {
+				st = replica
+			}
+			ok, retry, err := st.TryRateLimit(ctx, got.ID, 10, rateNow)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if !ok && (retry <= 0 || retry > time.Minute) {
+				t.Errorf("retryAfter = %v, want in (0, 1m]", retry)
+			}
+			allowed <- ok
+		}(i)
+	}
+	wg.Wait()
+	close(allowed)
+	admitted = 0
+	for ok := range allowed {
+		if ok {
+			admitted++
+		}
+	}
+	if admitted != 10 {
+		t.Fatalf("replicas admitted %d rate-limit hits, want exactly 10", admitted)
+	}
+	// Hits older than a minute no longer count (sliding window).
+	if ok, _, err := replica.TryRateLimit(ctx, got.ID, 10, rateNow.Add(61*time.Second)); err != nil || !ok {
+		t.Fatalf("rate limit after window: ok=%v err=%v", ok, err)
+	}
+	// rpm <= 0 is unlimited.
+	if ok, _, err := st.TryRateLimit(ctx, got.ID, 0, rateNow); err != nil || !ok {
+		t.Fatalf("unlimited rpm: ok=%v err=%v", ok, err)
+	}
 }

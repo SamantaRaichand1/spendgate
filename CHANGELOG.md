@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.6.0 — 2026-12-30
+
+Shared rate limits: per-key `rpm` hits moved from process memory into
+the store (`spendgate_rate_hits`), count-and-record serialised per key
+with a Postgres advisory lock, so the sliding-60s cap is global across
+replicas sharing one database — completing the multi-replica story
+from v0.5.0. Expired hits are pruned per key on each check; a store
+error fails closed. The in-memory store keeps identical semantics for
+single-process use.
+
 ## v0.5.0 — 2026-12-30
 
 Multi-replica budget enforcement: in-flight reservations moved from

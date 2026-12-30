@@ -49,6 +49,12 @@ CREATE TABLE IF NOT EXISTS spendgate_reservations (
 );
 CREATE INDEX IF NOT EXISTS spendgate_reservations_key_expiry
   ON spendgate_reservations (key_id, expires_at);
+CREATE TABLE IF NOT EXISTS spendgate_rate_hits (
+  key_id TEXT NOT NULL REFERENCES spendgate_keys(id),
+  hit_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS spendgate_rate_hits_key_time
+  ON spendgate_rate_hits (key_id, hit_at);
 `
 
 // Postgres is the durable Store. Migrations are idempotent DDL applied
@@ -320,6 +326,59 @@ func (p *Postgres) ReleaseReservation(ctx context.Context, id string) error {
 	_, err := p.pool.Exec(ctx,
 		`DELETE FROM spendgate_reservations WHERE id=$1`, id)
 	return err
+}
+
+// TryRateLimit serialises per key with a transaction-scoped advisory
+// lock (distinct from the budget lock, so rate checks and reservations
+// do not block each other), prunes the key's expired hits, and records
+// the hit only when the trailing-minute count is below rpm. Replicas
+// sharing this database therefore enforce one global rpm cap per key.
+func (p *Postgres) TryRateLimit(ctx context.Context, keyID string, rpm int, now time.Time) (bool, time.Duration, error) {
+	if rpm <= 0 {
+		return true, 0, nil
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return false, 0, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtext($1))`, "spendgate-rate:"+keyID); err != nil {
+		return false, 0, err
+	}
+	cutoff := now.Add(-time.Minute)
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM spendgate_rate_hits WHERE key_id=$1 AND hit_at <= $2`,
+		keyID, cutoff); err != nil {
+		return false, 0, err
+	}
+	var count int
+	var oldest *time.Time
+	if err := tx.QueryRow(ctx,
+		`SELECT COUNT(*), MIN(hit_at) FROM spendgate_rate_hits
+		 WHERE key_id=$1 AND hit_at > $2`, keyID, cutoff).
+		Scan(&count, &oldest); err != nil {
+		return false, 0, err
+	}
+	if count >= rpm {
+		retry := time.Minute
+		if oldest != nil {
+			retry = oldest.Add(time.Minute).Sub(now)
+			if retry < 0 {
+				retry = 0
+			}
+		}
+		return false, retry, tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO spendgate_rate_hits (key_id, hit_at) VALUES ($1,$2)`,
+		keyID, now); err != nil {
+		return false, 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, 0, err
+	}
+	return true, 0, nil
 }
 
 func (p *Postgres) Ping(ctx context.Context) error { return p.pool.Ping(ctx) }

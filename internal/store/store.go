@@ -102,6 +102,15 @@ type Store interface {
 	// ReleaseReservation drops a hold. Idempotent: releasing an
 	// unknown or already-expired reservation is not an error.
 	ReleaseReservation(ctx context.Context, id string) error
+	// TryRateLimit records a request hit for keyID if fewer than rpm
+	// hits fall in the trailing minute ending at now (sliding
+	// window); rpm <= 0 means unlimited and records nothing. When
+	// limited it returns allowed=false and how long until the oldest
+	// hit leaves the window. With Postgres the check is serialised
+	// per key across replicas, so the rpm cap is global, not
+	// per-replica. Replica clocks should be NTP-synced: hits are
+	// stamped with the caller's now.
+	TryRateLimit(ctx context.Context, keyID string, rpm int, now time.Time) (allowed bool, retryAfter time.Duration, err error)
 	Ping(ctx context.Context) error
 	Close()
 }
@@ -138,6 +147,7 @@ type Memory struct {
 	byHsh map[string]string
 	usage []Usage
 	res   map[string]memoryReservation // by reservation id
+	hits  map[string][]time.Time       // rate-limit hits by key id
 }
 
 type memoryReservation struct {
@@ -148,7 +158,7 @@ type memoryReservation struct {
 
 func NewMemory() *Memory {
 	return &Memory{keys: map[string]Key{}, byHsh: map[string]string{},
-		res: map[string]memoryReservation{}}
+		res: map[string]memoryReservation{}, hits: map[string][]time.Time{}}
 }
 
 func (m *Memory) CreateKey(_ context.Context, k Key) error {
@@ -327,6 +337,27 @@ func (m *Memory) ReleaseReservation(_ context.Context, id string) error {
 	defer m.mu.Unlock()
 	delete(m.res, id)
 	return nil
+}
+
+func (m *Memory) TryRateLimit(_ context.Context, keyID string, rpm int, now time.Time) (bool, time.Duration, error) {
+	if rpm <= 0 {
+		return true, 0, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cutoff := now.Add(-time.Minute)
+	kept := m.hits[keyID][:0]
+	for _, t := range m.hits[keyID] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= rpm {
+		m.hits[keyID] = kept
+		return false, kept[0].Add(time.Minute).Sub(now), nil
+	}
+	m.hits[keyID] = append(kept, now)
+	return true, 0, nil
 }
 
 func (m *Memory) Ping(context.Context) error { return nil }

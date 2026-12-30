@@ -18,6 +18,12 @@ dashboard / admin API ───────▶│  auth        │
 1. **Auth** — the client secret is SHA-256 hashed and looked up;
    revoked/unknown keys get 401. Plaintext secrets are never stored.
 2. **Rate limit** — per-key sliding 60s window (`rpm`, 0 = unlimited).
+   Hits are recorded in the store (`spendgate_rate_hits` with Postgres,
+   count-and-record serialised per key by advisory lock), so the cap
+   is global across replicas; expired hits are pruned per key on each
+   check. Hits are stamped with the serving replica's clock — keep
+   replica clocks NTP-synced. A store error fails closed (`500`), as
+   with budget reservations.
 3. **Model allowlist** — exact or prefix match (dated snapshots inherit
    the base model), checked before any upstream call.
 4. **Budget reservation** — estimated cost (input ≈ body chars/4,
@@ -58,16 +64,16 @@ rounding step and budget sums are exact.
 `store.Store` has two implementations: Postgres (pgx, idempotent DDL
 applied at startup under an advisory lock so replicas can start
 together, indexes on `(key_id, created_at)`) and in-memory (local
-dev/tests, data lost on restart; reservations then only span the one
-process). Budget periods are UTC calendar month/day, computed from
+dev/tests, data lost on restart; reservations and rate-limit hits
+then only span the one process). Budget periods are UTC calendar
+month/day, computed from
 ledger sums plus live reservations — there is no separate counter to
 drift.
 
 ## Known limits
 
-- Rate limits are per-replica (budget reservations are not: they are
-  shared via Postgres, see step 4). Budget-alert threshold checks are
-  serialised per replica, so with multiple replicas an alert could in
+- Budget-alert threshold checks are serialised per replica, so with
+  multiple replicas an alert could in
   principle double-fire if two requests cross a threshold at the same
   instant on different replicas; events carry ids for dedup.
 - A request can settle above its reservation if actual output exceeds

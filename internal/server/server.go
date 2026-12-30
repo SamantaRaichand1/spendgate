@@ -22,7 +22,6 @@ import (
 	"github.com/SamantaRaichand1/spendgate/internal/alerts"
 	"github.com/SamantaRaichand1/spendgate/internal/config"
 	"github.com/SamantaRaichand1/spendgate/internal/pricing"
-	"github.com/SamantaRaichand1/spendgate/internal/ratelimit"
 	"github.com/SamantaRaichand1/spendgate/internal/store"
 )
 
@@ -30,17 +29,16 @@ import (
 var dashboardHTML []byte
 
 type Server struct {
-	cfg     config.Config
-	store   store.Store
-	prices  *pricing.Table
-	limiter *ratelimit.Limiter
-	client  *http.Client
-	log     *slog.Logger
-	now     func() time.Time
+	cfg    config.Config
+	store  store.Store
+	prices *pricing.Table
+	client *http.Client
+	log    *slog.Logger
+	now    func() time.Time
 
-	// Budget reservations live in the store, so with Postgres strict
-	// budget enforcement holds across replicas. See
-	// docs/architecture.md.
+	// Budget reservations and rate-limit hits live in the store, so
+	// with Postgres strict budget and rpm enforcement hold across
+	// replicas. See docs/architecture.md.
 
 	// Budget-alert webhook (nil when ALERT_WEBHOOK_URL is unset).
 	// alertMu serialises ledger write + threshold check so concurrent
@@ -52,9 +50,8 @@ type Server struct {
 func New(cfg config.Config, st store.Store, prices *pricing.Table, log *slog.Logger) *Server {
 	s := &Server{
 		cfg: cfg, store: st, prices: prices, log: log,
-		limiter: ratelimit.New(),
-		client:  &http.Client{Timeout: cfg.UpstreamTimeout},
-		now:     time.Now,
+		client: &http.Client{Timeout: cfg.UpstreamTimeout},
+		now:    time.Now,
 	}
 	if cfg.AlertWebhookURL != "" {
 		s.alerter = alerts.New(cfg.AlertWebhookURL, cfg.AlertWebhookSecret, log)
@@ -278,13 +275,21 @@ func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
 	if !ok {
 		return key, nil, req, "", false, false
 	}
-	if allowed, retry := s.limiter.Allow(key.ID, key.RPM); !allowed {
+	allowed, retry, err := s.store.TryRateLimit(r.Context(), key.ID, key.RPM, s.now())
+	if err != nil {
+		// Fail closed, like the budget reservation: a store outage
+		// must not silently drop the rpm cap.
+		s.log.Error("rate limit", "err", err)
+		writeProxyError(w, anthropic, http.StatusInternalServerError, "internal", "internal error")
+		return key, nil, req, "", false, false
+	}
+	if !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
 		writeProxyError(w, anthropic, http.StatusTooManyRequests, "rate_limited",
 			fmt.Sprintf("rate limit exceeded for key %q", key.Name))
 		return key, nil, req, "", false, false
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes))
+	body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes))
 	if err != nil {
 		writeProxyError(w, anthropic, http.StatusRequestEntityTooLarge,
 			"body_too_large", "request body too large")
