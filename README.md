@@ -93,6 +93,14 @@ replicas sharing one Postgres. A key may also set `max_output_tokens`:
 requests asking for more output (or none) are clamped to the cap before
 reaching the provider — visible via the `X-Spendgate-Max-Output-Tokens`
 response header — so one runaway completion cannot blow the budget.
+A key may also set `max_concurrent`: at most that many proxied requests
+run at once for the key; excess requests are refused immediately with
+`429 concurrency_limited` (plus `Retry-After` and an
+`X-Spendgate-Max-Concurrent` header) instead of queueing, so one noisy
+client cannot monopolise the upstream. Unlike budgets and `rpm`, the
+concurrency cap is enforced in-process per replica — with N replicas
+the effective cap is `max_concurrent` × N. `count_tokens` does not
+consume a slot.
 A key may also set `allowed_ips` (IPs or CIDR prefixes): requests from
 any other source are refused `403 ip_not_allowed` before rate limiting
 or budgeting, so a leaked key is useless outside its network. The
@@ -206,6 +214,6 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=d
 
 ## Roadmap
 
-Per-key max-tokens caps.
+Per-key monthly token budgets (input + output), alongside dollar budgets.
 
 MIT licensed. Built with AI assistance.

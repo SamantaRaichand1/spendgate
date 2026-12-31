@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.12.0 — 2027-01-01
+
+Per-key concurrency caps: a key may set `max_concurrent` (admin API or
+dashboard) to bound simultaneous in-flight proxied requests. Excess
+requests are refused immediately with `429 concurrency_limited`,
+`Retry-After: 1` and an `X-Spendgate-Max-Concurrent` header, in the
+provider's error envelope, before any budget reservation — so a noisy
+client cannot monopolise the upstream or hold budget hostage. Slots
+are released on handler completion (streaming included) and when the
+budget reservation fails; `count_tokens` never consumes a slot.
+Enforcement is in-process per replica (effective cap = cap × replicas),
+unlike store-backed budgets/rpm. Postgres gains an idempotent
+`max_concurrent` column; bootstrap re-upserts preserve an admin-set cap.
+
 ## v0.11.0 — 2026-12-31
 
 Embeddings route: `POST /v1/embeddings` proxies to the

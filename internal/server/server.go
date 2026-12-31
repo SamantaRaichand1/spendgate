@@ -47,13 +47,20 @@ type Server struct {
 	// requests cannot double-fire or skip a crossing.
 	alerter *alerts.Dispatcher
 	alertMu sync.Mutex
+
+	// inFlight counts proxied requests currently running per key,
+	// for the per-key max_concurrent cap. In-process only: with N
+	// replicas the effective cap is max_concurrent x N.
+	inFlightMu sync.Mutex
+	inFlight   map[string]int
 }
 
 func New(cfg config.Config, st store.Store, prices *pricing.Table, log *slog.Logger) *Server {
 	s := &Server{
 		cfg: cfg, store: st, prices: prices, log: log,
-		client: &http.Client{Timeout: cfg.UpstreamTimeout},
-		now:    time.Now,
+		client:   &http.Client{Timeout: cfg.UpstreamTimeout},
+		now:      time.Now,
+		inFlight: map[string]int{},
 	}
 	if cfg.AlertWebhookURL != "" {
 		s.alerter = alerts.New(cfg.AlertWebhookURL, cfg.AlertWebhookSecret, log)
@@ -374,16 +381,17 @@ type proxyOptions struct {
 // reservation when ok.
 func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
 	opts proxyOptions) (key store.Key, body []byte, req chatRequest,
-	reservationID string, priced, ok bool) {
+	reservationID string, priced, ok bool, release func()) {
+	release = func() {}
 	anthropic, withBudget := opts.anthropic, opts.withBudget
 	key, ok = s.authenticateAs(w, r, anthropic)
 	if !ok {
-		return key, nil, req, "", false, false
+		return key, nil, req, "", false, false, release
 	}
 	if len(key.AllowedIPs) > 0 && !store.IPAllowed(key.AllowedIPs, s.clientIP(r)) {
 		writeProxyError(w, anthropic, http.StatusForbidden, "ip_not_allowed",
 			fmt.Sprintf("source IP is not allowed for key %q", key.Name))
-		return key, nil, req, "", false, false
+		return key, nil, req, "", false, false, release
 	}
 	allowed, retry, err := s.store.TryRateLimit(r.Context(), key.ID, key.RPM, s.now())
 	if err != nil {
@@ -391,32 +399,54 @@ func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
 		// must not silently drop the rpm cap.
 		s.log.Error("rate limit", "err", err)
 		writeProxyError(w, anthropic, http.StatusInternalServerError, "internal", "internal error")
-		return key, nil, req, "", false, false
+		return key, nil, req, "", false, false, release
 	}
 	if !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
 		writeProxyError(w, anthropic, http.StatusTooManyRequests, "rate_limited",
 			fmt.Sprintf("rate limit exceeded for key %q", key.Name))
-		return key, nil, req, "", false, false
+		return key, nil, req, "", false, false, release
 	}
 	body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes))
 	if err != nil {
 		writeProxyError(w, anthropic, http.StatusRequestEntityTooLarge,
 			"body_too_large", "request body too large")
-		return key, nil, req, "", false, false
+		return key, nil, req, "", false, false, release
 	}
 	if err := json.Unmarshal(body, &req); err != nil || req.Model == "" {
 		writeProxyError(w, anthropic, http.StatusBadRequest, "invalid_request",
 			"body must be JSON with a model")
-		return key, nil, req, "", false, false
+		return key, nil, req, "", false, false, release
 	}
 	if len(key.AllowedModels) > 0 && !modelAllowed(key.AllowedModels, req.Model) {
 		writeProxyError(w, anthropic, http.StatusForbidden, "model_not_allowed",
 			fmt.Sprintf("model %q is not allowed for key %q", req.Model, key.Name))
-		return key, nil, req, "", false, false
+		return key, nil, req, "", false, false, release
 	}
 	if !withBudget {
-		return key, body, req, "", false, true
+		return key, body, req, "", false, true, release
+	}
+	if key.MaxConcurrent > 0 {
+		s.inFlightMu.Lock()
+		if s.inFlight[key.ID] >= key.MaxConcurrent {
+			s.inFlightMu.Unlock()
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("X-Spendgate-Max-Concurrent", strconv.Itoa(key.MaxConcurrent))
+			writeProxyError(w, anthropic, http.StatusTooManyRequests, "concurrency_limited",
+				fmt.Sprintf("concurrency limit exceeded for key %q", key.Name))
+			return key, nil, req, "", false, false, release
+		}
+		s.inFlight[key.ID]++
+		s.inFlightMu.Unlock()
+		release = func() {
+			s.inFlightMu.Lock()
+			if s.inFlight[key.ID] <= 1 {
+				delete(s.inFlight, key.ID)
+			} else {
+				s.inFlight[key.ID]--
+			}
+			s.inFlightMu.Unlock()
+		}
 	}
 	// Enforce the key's per-request output cap before reserving, so
 	// the reservation prices what the provider can actually generate.
@@ -445,17 +475,20 @@ func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
 	}
 	estimate, priced := s.pricesFor(key).CostMicro(req.Model, int64(len(body))/4+1, outTokens)
 	reservationID, err = s.reserve(r.Context(), key, estimate)
+	if err != nil {
+		release()
+	}
 	if errors.Is(err, errBudgetExceeded) {
 		writeProxyError(w, anthropic, http.StatusPaymentRequired, "budget_exceeded",
 			fmt.Sprintf("budget exceeded for key %q", key.Name))
-		return key, nil, req, "", priced, false
+		return key, nil, req, "", priced, false, release
 	}
 	if err != nil {
 		s.log.Error("reserve", "err", err)
 		writeProxyError(w, anthropic, http.StatusInternalServerError, "internal", "internal error")
-		return key, nil, req, "", priced, false
+		return key, nil, req, "", priced, false, release
 	}
-	return key, body, req, reservationID, priced, true
+	return key, body, req, reservationID, priced, true, release
 }
 
 func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
@@ -465,11 +498,12 @@ func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
 			"UPSTREAM_API_KEY is not configured")
 		return
 	}
-	key, body, req, reservationID, priced, ok := s.prepareProxy(w, r, proxyOptions{withBudget: true})
+	key, body, req, reservationID, priced, ok, release := s.prepareProxy(w, r, proxyOptions{withBudget: true})
 	if !ok {
 		return
 	}
 	defer s.settle(reservationID)
+	defer release()
 
 	upBody := body
 	if req.Stream && s.cfg.InjectStreamUsage {
@@ -688,6 +722,7 @@ type createKeyRequest struct {
 	DailyBudgetUSD   float64  `json:"daily_budget_usd"`
 	RPM              int      `json:"rpm"`
 	MaxOutputTokens  int64    `json:"max_output_tokens"`
+	MaxConcurrent    int      `json:"max_concurrent"`
 	AllowedModels    []string `json:"allowed_models"`
 	AllowedIPs       []string `json:"allowed_ips"`
 	// ExpiresAt is an optional RFC 3339 timestamp after which the
@@ -701,9 +736,9 @@ type createKeyRequest struct {
 func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 	var req createKeyRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil ||
-		strings.TrimSpace(req.Name) == "" || req.MonthlyBudgetUSD < 0 || req.DailyBudgetUSD < 0 || req.RPM < 0 || req.MaxOutputTokens < 0 {
+		strings.TrimSpace(req.Name) == "" || req.MonthlyBudgetUSD < 0 || req.DailyBudgetUSD < 0 || req.RPM < 0 || req.MaxOutputTokens < 0 || req.MaxConcurrent < 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request",
-			"name is required; budgets, rpm and max_output_tokens must be non-negative")
+			"name is required; budgets, rpm, max_output_tokens and max_concurrent must be non-negative")
 		return
 	}
 	allowedIPs, err := store.NormalizeAllowedIPs(req.AllowedIPs)
@@ -733,8 +768,8 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		ID: store.NewID("key_"), Name: req.Name, Hash: store.HashSecret(secret),
 		Prefix: secret[:10], MonthlyBudgetMicro: pricing.USDToMicro(req.MonthlyBudgetUSD),
 		DailyBudgetMicro: pricing.USDToMicro(req.DailyBudgetUSD), RPM: req.RPM,
-		MaxOutputTokens: req.MaxOutputTokens,
-		AllowedModels:   req.AllowedModels, AllowedIPs: allowedIPs,
+		MaxOutputTokens: req.MaxOutputTokens, MaxConcurrent: req.MaxConcurrent,
+		AllowedModels: req.AllowedModels, AllowedIPs: allowedIPs,
 		ExpiresAt: req.ExpiresAt, PriceOverrides: priceOverrides,
 		CreatedAt: s.now(),
 	}

@@ -23,12 +23,13 @@ func (s *Server) proxyEmbeddings(w http.ResponseWriter, r *http.Request) {
 			"UPSTREAM_API_KEY is not configured")
 		return
 	}
-	key, body, req, reservationID, priced, ok := s.prepareProxy(w, r,
+	key, body, req, reservationID, priced, ok, release := s.prepareProxy(w, r,
 		proxyOptions{withBudget: true, inputOnly: true})
 	if !ok {
 		return
 	}
 	defer s.settle(reservationID)
+	defer release()
 
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
 		s.cfg.UpstreamBaseURL+"/v1/embeddings", bytes.NewReader(body))

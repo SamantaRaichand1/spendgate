@@ -120,11 +120,12 @@ func (s *Server) proxyMessages(w http.ResponseWriter, r *http.Request) {
 	if !s.anthropicConfigured(w) {
 		return
 	}
-	key, body, req, reservationID, priced, ok := s.prepareProxy(w, r, proxyOptions{anthropic: true, withBudget: true})
+	key, body, req, reservationID, priced, ok, release := s.prepareProxy(w, r, proxyOptions{anthropic: true, withBudget: true})
 	if !ok {
 		return
 	}
 	defer s.settle(reservationID)
+	defer release()
 
 	// No retries: messages are not idempotent and a retry could
 	// double-bill the upstream account.
@@ -267,7 +268,7 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 	if !s.anthropicConfigured(w) {
 		return
 	}
-	_, body, _, _, _, ok := s.prepareProxy(w, r, proxyOptions{anthropic: true})
+	_, body, _, _, _, ok, _ := s.prepareProxy(w, r, proxyOptions{anthropic: true})
 	if !ok {
 		return
 	}
