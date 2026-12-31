@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS spendgate_keys (
   allowed_models TEXT[] NOT NULL DEFAULT '{}',
   allowed_ips TEXT[] NOT NULL DEFAULT '{}',
   expires_at TIMESTAMPTZ,
+  price_overrides JSONB,
   revoked BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL
 );
@@ -64,6 +66,8 @@ ALTER TABLE spendgate_keys
   ADD COLUMN IF NOT EXISTS allowed_ips TEXT[] NOT NULL DEFAULT '{}';
 ALTER TABLE spendgate_keys
   ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE spendgate_keys
+  ADD COLUMN IF NOT EXISTS price_overrides JSONB;
 `
 
 // Postgres is the durable Store. Migrations are idempotent DDL applied
@@ -101,41 +105,68 @@ func NewPostgres(ctx context.Context, url string) (*Postgres, error) {
 }
 
 const keyCols = `id, name, hash, prefix, monthly_budget_micro, daily_budget_micro,
-	rpm, max_output_tokens, allowed_models, allowed_ips, expires_at, revoked, created_at`
+	rpm, max_output_tokens, allowed_models, allowed_ips, expires_at, price_overrides, revoked, created_at`
 
 func scanKey(row pgx.Row) (Key, error) {
 	var k Key
+	var overrides []byte
 	err := row.Scan(&k.ID, &k.Name, &k.Hash, &k.Prefix, &k.MonthlyBudgetMicro,
 		&k.DailyBudgetMicro, &k.RPM, &k.MaxOutputTokens, &k.AllowedModels, &k.AllowedIPs,
-		&k.ExpiresAt, &k.Revoked, &k.CreatedAt)
+		&k.ExpiresAt, &overrides, &k.Revoked, &k.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Key{}, ErrNotFound
 	}
-	return k, err
+	if err != nil {
+		return k, err
+	}
+	if len(overrides) > 0 {
+		if err := json.Unmarshal(overrides, &k.PriceOverrides); err != nil {
+			return k, fmt.Errorf("decode price_overrides: %w", err)
+		}
+	}
+	return k, nil
+}
+
+// overridesJSON marshals price overrides for the JSONB column; nil
+// stays SQL NULL so the upsert can preserve an admin-set value.
+func overridesJSON(k Key) ([]byte, error) {
+	if k.PriceOverrides == nil {
+		return nil, nil
+	}
+	return json.Marshal(k.PriceOverrides)
 }
 
 func (p *Postgres) CreateKey(ctx context.Context, k Key) error {
-	_, err := p.pool.Exec(ctx, `INSERT INTO spendgate_keys (`+keyCols+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+	overrides, err := overridesJSON(k)
+	if err != nil {
+		return err
+	}
+	_, err = p.pool.Exec(ctx, `INSERT INTO spendgate_keys (`+keyCols+`)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
 		k.ID, k.Name, k.Hash, k.Prefix, k.MonthlyBudgetMicro, k.DailyBudgetMicro,
 		k.RPM, k.MaxOutputTokens, nonNil(k.AllowedModels), nonNil(k.AllowedIPs),
-		k.ExpiresAt, k.Revoked, k.CreatedAt)
+		k.ExpiresAt, overrides, k.Revoked, k.CreatedAt)
 	return err
 }
 
 func (p *Postgres) UpsertKeyByHash(ctx context.Context, k Key) error {
-	_, err := p.pool.Exec(ctx, `INSERT INTO spendgate_keys (`+keyCols+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+	overrides, err := overridesJSON(k)
+	if err != nil {
+		return err
+	}
+	_, err = p.pool.Exec(ctx, `INSERT INTO spendgate_keys (`+keyCols+`)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		ON CONFLICT (hash) DO UPDATE SET name=EXCLUDED.name, prefix=EXCLUDED.prefix,
 		  monthly_budget_micro=EXCLUDED.monthly_budget_micro,
 		  daily_budget_micro=EXCLUDED.daily_budget_micro, rpm=EXCLUDED.rpm,
 		  max_output_tokens=EXCLUDED.max_output_tokens,
 		  allowed_models=EXCLUDED.allowed_models,
 		  allowed_ips=EXCLUDED.allowed_ips,
-		  expires_at=COALESCE(EXCLUDED.expires_at, spendgate_keys.expires_at)`,
+		  expires_at=COALESCE(EXCLUDED.expires_at, spendgate_keys.expires_at),
+		  price_overrides=COALESCE(EXCLUDED.price_overrides, spendgate_keys.price_overrides)`,
 		k.ID, k.Name, k.Hash, k.Prefix, k.MonthlyBudgetMicro, k.DailyBudgetMicro,
 		k.RPM, k.MaxOutputTokens, nonNil(k.AllowedModels), nonNil(k.AllowedIPs),
-		k.ExpiresAt, k.Revoked, k.CreatedAt)
+		k.ExpiresAt, overrides, k.Revoked, k.CreatedAt)
 	return err
 }
 

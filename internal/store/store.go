@@ -11,6 +11,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/SamantaRaichand1/spendgate/internal/pricing"
 )
 
 var ErrNotFound = errors.New("not found")
@@ -37,8 +39,13 @@ type Key struct {
 	// ExpiresAt, when set, is when the key stops authenticating
 	// (401 key_expired). Nil means the key never expires.
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
-	Revoked   bool       `json:"revoked"`
-	CreatedAt time.Time  `json:"created_at"`
+	// PriceOverrides replaces the global price table for this key,
+	// per model (USD per 1M tokens; see pricing.NormalizeOverrides).
+	// It can price models the global table does not know. Nil means
+	// global pricing only.
+	PriceOverrides map[string]pricing.ModelPrice `json:"price_overrides,omitempty"`
+	Revoked        bool                          `json:"revoked"`
+	CreatedAt      time.Time                     `json:"created_at"`
 }
 
 // Expired reports whether the key has an expiry at or before now.
@@ -193,6 +200,11 @@ func (m *Memory) UpsertKeyByHash(ctx context.Context, k Key) error {
 	if id, ok := m.byHsh[k.Hash]; ok {
 		existing := m.keys[id]
 		k.ID, k.CreatedAt, k.Revoked = existing.ID, existing.CreatedAt, existing.Revoked
+		if k.PriceOverrides == nil {
+			// Same preservation as expiry: bootstrap upserts carry
+			// no overrides.
+			k.PriceOverrides = existing.PriceOverrides
+		}
 		if k.ExpiresAt == nil {
 			// Bootstrap upserts carry no expiry; keep one set via
 			// the admin API instead of wiping it on restart.

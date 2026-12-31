@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.10.0 — 2026-12-31
+
+Per-key price overrides: a key may set `price_overrides`
+(`{"model":{"input_per_1m":x,"output_per_1m":y}}`) via the admin API
+or dashboard to replace global model prices for that key only —
+negotiated rates, internal transfer pricing, or pricing a model the
+global table does not know (such entries are priced, not estimated).
+Overrides govern the reservation estimate and the settled cost on
+both provider routes, with Anthropic cache multipliers applied to the
+override input price; exact-then-longest-prefix lookup means a
+base-model override covers dated snapshots, and a zero price counts
+as priced. Invalid overrides (negative/non-finite, empty or
+case-duplicate model names, more than 100 models) are rejected `400`
+at creation. Bootstrap `SPENDGATE_KEYS` entries carry no overrides,
+and their restart re-upsert preserves admin-set overrides (memory
+and Postgres). Postgres gains an idempotent `price_overrides` JSONB
+column.
+
 ## v0.9.0 — 2026-12-31
 
 Per-key expiry: a key may set `expires_at` (RFC 3339) via the admin

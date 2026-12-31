@@ -150,7 +150,7 @@ func (s *Server) proxyMessages(w http.ResponseWriter, r *http.Request) {
 		if model == "" {
 			model = req.Model
 		}
-		cost, costPriced := u.cost(s.prices, model)
+		cost, costPriced := u.cost(s.pricesFor(key), model)
 		s.record(r, key, model, u.toUsage(), cost,
 			estimated || !costPriced || !priced, resp.StatusCode, start)
 		return
@@ -176,7 +176,7 @@ func (s *Server) proxyMessages(w http.ResponseWriter, r *http.Request) {
 	if parsed.Model != "" {
 		model = parsed.Model
 	}
-	cost, costPriced := u.cost(s.prices, model)
+	cost, costPriced := u.cost(s.pricesFor(key), model)
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		s.record(r, key, model, u.toUsage(), cost,
 			estimated || !costPriced, resp.StatusCode, start)

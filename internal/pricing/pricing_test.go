@@ -1,6 +1,10 @@
 package pricing
 
-import "testing"
+import (
+	"fmt"
+	"math"
+	"testing"
+)
 
 func TestCostMicro(t *testing.T) {
 	tab := Default()
@@ -53,5 +57,59 @@ func TestCostMicroWithCache(t *testing.T) {
 	}
 	if _, ok := tab.CostMicroWithCache("unknown-model", 1, 1, 1, 1, 1); ok {
 		t.Fatal("unknown model must be unpriced")
+	}
+}
+
+func TestWithOverrides(t *testing.T) {
+	base := Default()
+	eff := base.WithOverrides(map[string]ModelPrice{
+		"GPT-4o":       {InputPer1M: 1, OutputPer1M: 4},
+		"internal-llm": {InputPer1M: 0, OutputPer1M: 0},
+	})
+	if cost, ok := eff.CostMicro("gpt-4o", 1000, 500); !ok || cost != 3000 {
+		t.Fatalf("override cost = %d ok=%v, want 3000 true", cost, ok)
+	}
+	// Dated snapshot inherits the override via prefix lookup.
+	if cost, ok := eff.CostMicro("gpt-4o-2024-08-06", 1000, 500); !ok || cost != 3000 {
+		t.Fatalf("snapshot cost = %d ok=%v, want 3000 true", cost, ok)
+	}
+	// A zero override still counts as priced.
+	if cost, ok := eff.CostMicro("internal-llm-1", 1000, 500); !ok || cost != 0 {
+		t.Fatalf("zero override = %d ok=%v, want 0 true", cost, ok)
+	}
+	// Receiver unchanged; no overrides returns the receiver.
+	if cost, _ := base.CostMicro("gpt-4o", 1000, 500); cost != 7500 {
+		t.Fatalf("base cost = %d, want 7500", cost)
+	}
+	if base.WithOverrides(nil) != base {
+		t.Fatal("WithOverrides(nil) should return the receiver")
+	}
+}
+
+func TestNormalizeOverrides(t *testing.T) {
+	out, err := NormalizeOverrides(map[string]ModelPrice{" GPT-4o ": {InputPer1M: 1, OutputPer1M: 2}})
+	if err != nil || out["gpt-4o"].InputPer1M != 1 {
+		t.Fatalf("normalize = %v %v", out, err)
+	}
+	if out, err := NormalizeOverrides(nil); out != nil || err != nil {
+		t.Fatalf("nil = %v %v, want nil nil", out, err)
+	}
+	bad := []map[string]ModelPrice{
+		{"gpt-4o": {InputPer1M: -1}},
+		{"gpt-4o": {OutputPer1M: math.Inf(1)}},
+		{"": {InputPer1M: 1}},
+		{"gpt-4o": {InputPer1M: 1}, "GPT-4O": {InputPer1M: 2}},
+	}
+	for _, in := range bad {
+		if _, err := NormalizeOverrides(in); err == nil {
+			t.Fatalf("NormalizeOverrides(%v) should fail", in)
+		}
+	}
+	many := make(map[string]ModelPrice, MaxOverrides+1)
+	for i := 0; i <= MaxOverrides; i++ {
+		many[fmt.Sprintf("model-%d", i)] = ModelPrice{InputPer1M: 1}
+	}
+	if _, err := NormalizeOverrides(many); err == nil {
+		t.Fatal("over-limit overrides should fail")
 	}
 }
