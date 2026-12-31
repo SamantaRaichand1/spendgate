@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.11.0 — 2026-12-31
+
+Embeddings route: `POST /v1/embeddings` proxies to the
+OpenAI-compatible upstream under the same keys, budgets, rate limits,
+model/IP allowlists and price overrides as chat. Cost is input tokens
+only — the reservation prices the estimated input alone and the
+per-key output cap does not apply (nothing is injected into the
+body). Built-in prices for `text-embedding-3-small` ($0.02/1M),
+`text-embedding-3-large` ($0.13/1M) and `text-embedding-ada-002`
+($0.10/1M); other embedding models price via `PRICING_JSON` or a
+per-key override. Settlement uses `usage.prompt_tokens` (falling back
+to `total_tokens`); when the provider reports no usage, input tokens
+are estimated from body size and the ledger entry is marked
+estimated instead of recording zero. Upstream errors pass through
+with a zero-cost ledger entry, as on the chat route.
+
 ## v0.10.0 — 2026-12-31
 
 Per-key price overrides: a key may set `price_overrides`

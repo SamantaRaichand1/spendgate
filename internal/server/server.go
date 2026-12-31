@@ -77,6 +77,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("GET /metrics", s.metrics)
 	mux.HandleFunc("POST /v1/chat/completions", s.proxyChat)
+	mux.HandleFunc("POST /v1/embeddings", s.proxyEmbeddings)
 	mux.HandleFunc("POST /v1/messages", s.proxyMessages)
 	mux.HandleFunc("POST /v1/messages/count_tokens", s.countTokens)
 	mux.HandleFunc("GET /v1/models", s.models)
@@ -354,14 +355,27 @@ func (s *Server) clientIP(r *http.Request) netip.Addr {
 	return addr.Unmap()
 }
 
-// prepareProxy runs the shared pre-flight for both provider routes:
+// proxyOptions selects the route flavour for prepareProxy.
+type proxyOptions struct {
+	// anthropic selects the Anthropic error envelope.
+	anthropic bool
+	// withBudget reserves an estimate against the key's budgets.
+	withBudget bool
+	// inputOnly is for embeddings: there are no output tokens, so the
+	// per-key output cap does not apply and the reservation prices
+	// the estimated input alone.
+	inputOnly bool
+}
+
+// prepareProxy runs the shared pre-flight for the provider routes:
 // auth, rate limit, body/model validation, model allowlist, and (when
 // withBudget) the budget reservation. On failure it has already
 // written the provider-shaped error. Caller must settle the
 // reservation when ok.
 func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
-	anthropic, withBudget bool) (key store.Key, body []byte, req chatRequest,
+	opts proxyOptions) (key store.Key, body []byte, req chatRequest,
 	reservationID string, priced, ok bool) {
+	anthropic, withBudget := opts.anthropic, opts.withBudget
 	key, ok = s.authenticateAs(w, r, anthropic)
 	if !ok {
 		return key, nil, req, "", false, false
@@ -408,7 +422,7 @@ func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
 	// the reservation prices what the provider can actually generate.
 	// Clamping (not rejecting) keeps clients that default to a huge
 	// max_tokens working; the header makes the clamp visible.
-	if key.MaxOutputTokens > 0 {
+	if key.MaxOutputTokens > 0 && !opts.inputOnly {
 		if req.requestedOutputTokens() == 0 ||
 			req.requestedOutputTokens() > key.MaxOutputTokens {
 			body = clampOutputTokens(body, anthropic, req, key.MaxOutputTokens)
@@ -418,12 +432,16 @@ func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
 	}
 	// Reserve an estimate: ~4 chars/token of request body plus the
 	// requested (or default) output cap, priced at the model's rates.
-	outTokens := s.cfg.ReserveOutputTokens
-	if requested := req.requestedOutputTokens(); requested > 0 {
-		outTokens = requested
-	}
-	if key.MaxOutputTokens > 0 && key.MaxOutputTokens < outTokens {
-		outTokens = key.MaxOutputTokens
+	// Input-only routes (embeddings) reserve the input estimate alone.
+	var outTokens int64
+	if !opts.inputOnly {
+		outTokens = s.cfg.ReserveOutputTokens
+		if requested := req.requestedOutputTokens(); requested > 0 {
+			outTokens = requested
+		}
+		if key.MaxOutputTokens > 0 && key.MaxOutputTokens < outTokens {
+			outTokens = key.MaxOutputTokens
+		}
 	}
 	estimate, priced := s.pricesFor(key).CostMicro(req.Model, int64(len(body))/4+1, outTokens)
 	reservationID, err = s.reserve(r.Context(), key, estimate)
@@ -447,7 +465,7 @@ func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
 			"UPSTREAM_API_KEY is not configured")
 		return
 	}
-	key, body, req, reservationID, priced, ok := s.prepareProxy(w, r, false, true)
+	key, body, req, reservationID, priced, ok := s.prepareProxy(w, r, proxyOptions{withBudget: true})
 	if !ok {
 		return
 	}
