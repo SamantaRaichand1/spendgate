@@ -77,6 +77,60 @@ func (t *Table) LoadJSON(b []byte) error {
 	return nil
 }
 
+// MaxOverrides bounds per-key price overrides so a key cannot carry an
+// unbounded pricing table.
+const MaxOverrides = 100
+
+// NormalizeOverrides validates per-key price overrides and returns them
+// keyed by lower-cased model name, matching Table lookup. Empty input
+// returns nil. Prices must be finite and non-negative; a zero price is
+// allowed (a negotiated free model) and still counts as priced.
+func NormalizeOverrides(in map[string]ModelPrice) (map[string]ModelPrice, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if len(in) > MaxOverrides {
+		return nil, fmt.Errorf("at most %d price overrides per key", MaxOverrides)
+	}
+	out := make(map[string]ModelPrice, len(in))
+	for model, p := range in {
+		name := strings.ToLower(strings.TrimSpace(model))
+		if name == "" {
+			return nil, fmt.Errorf("price override model name must not be empty")
+		}
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("duplicate price override for %q", name)
+		}
+		for _, v := range []float64{p.InputPer1M, p.OutputPer1M} {
+			if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, fmt.Errorf("price override for %q must be finite and non-negative", name)
+			}
+		}
+		out[name] = p
+	}
+	return out, nil
+}
+
+// WithOverrides returns a table where overrides win over this table's
+// prices, including pricing models this table does not know. The
+// receiver is unchanged; with no overrides it returns the receiver.
+// Override keys are lower-cased; exact-then-longest-prefix lookup
+// applies across the merged table, so an override for a base model
+// also covers its dated snapshots unless a longer entry matches.
+func (t *Table) WithOverrides(overrides map[string]ModelPrice) *Table {
+	if len(overrides) == 0 {
+		return t
+	}
+	m := make(map[string]ModelPrice, len(t.models)+len(overrides))
+	for k, v := range t.models {
+		m[k] = v
+	}
+	for k, v := range overrides {
+		m[strings.ToLower(k)] = v
+	}
+	return &Table{models: m}
+}
+
 func (t *Table) Lookup(model string) (ModelPrice, bool) {
 	m := strings.ToLower(model)
 	if p, ok := t.models[m]; ok {

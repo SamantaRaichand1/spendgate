@@ -68,7 +68,12 @@ dashboard / admin API ───────▶│  auth        │
    priced at 1.25x/2x/0.1x of input and folded into prompt tokens).
    Missing usage (e.g. upstream ignores `include_usage`) falls
    back to a content-length estimate flagged `estimated=true`.
-   Unpriced models record $0, also flagged.
+   Unpriced models record $0, also flagged. Pricing is per key: the
+   global table merged with the key's `price_overrides` (validated at
+   creation, stored as JSONB in Postgres, preserved across bootstrap
+   re-upserts) prices both the step-4 reservation estimate and the
+   settled cost, so negotiated/internal rates govern the budget end
+   to end.
 
 ## Money
 

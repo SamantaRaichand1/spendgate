@@ -196,6 +196,14 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
 
+// pricesFor returns the price table effective for a key: the global
+// table with the key's per-model overrides applied. Reservation
+// estimates and settled costs both use it, so a negotiated or
+// internal-transfer price governs the budget end to end.
+func (s *Server) pricesFor(key store.Key) *pricing.Table {
+	return s.prices.WithOverrides(key.PriceOverrides)
+}
+
 // --- budgets ---
 
 func monthStart(t time.Time) time.Time {
@@ -417,7 +425,7 @@ func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
 	if key.MaxOutputTokens > 0 && key.MaxOutputTokens < outTokens {
 		outTokens = key.MaxOutputTokens
 	}
-	estimate, priced := s.prices.CostMicro(req.Model, int64(len(body))/4+1, outTokens)
+	estimate, priced := s.pricesFor(key).CostMicro(req.Model, int64(len(body))/4+1, outTokens)
 	reservationID, err = s.reserve(r.Context(), key, estimate)
 	if errors.Is(err, errBudgetExceeded) {
 		writeProxyError(w, anthropic, http.StatusPaymentRequired, "budget_exceeded",
@@ -469,7 +477,7 @@ func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
 
 	if req.Stream && resp.StatusCode == http.StatusOK {
 		u, estimated := s.streamThrough(w, resp)
-		cost, costPriced := s.prices.CostMicro(req.Model, u.PromptTokens, u.CompletionTokens)
+		cost, costPriced := s.pricesFor(key).CostMicro(req.Model, u.PromptTokens, u.CompletionTokens)
 		s.record(r, key, req.Model, u, cost, estimated || !costPriced || !priced, resp.StatusCode, start)
 		return
 	}
@@ -493,7 +501,7 @@ func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
 	if parsed.Model != "" {
 		model = parsed.Model
 	}
-	cost, costPriced := s.prices.CostMicro(model, u.PromptTokens, u.CompletionTokens)
+	cost, costPriced := s.pricesFor(key).CostMicro(model, u.PromptTokens, u.CompletionTokens)
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		s.record(r, key, model, u, cost, estimated || !costPriced, resp.StatusCode, start)
 	} else {
@@ -667,6 +675,9 @@ type createKeyRequest struct {
 	// ExpiresAt is an optional RFC 3339 timestamp after which the
 	// key stops authenticating. Omit for a key that never expires.
 	ExpiresAt *time.Time `json:"expires_at"`
+	// PriceOverrides optionally replaces global model prices for
+	// this key: {"model": {"input_per_1m": x, "output_per_1m": y}}.
+	PriceOverrides map[string]pricing.ModelPrice `json:"price_overrides"`
 }
 
 func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
@@ -681,6 +692,11 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request",
 			"allowed_ips entries must be IPs or CIDR prefixes")
+		return
+	}
+	priceOverrides, err := pricing.NormalizeOverrides(req.PriceOverrides)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
 	if req.ExpiresAt != nil && !req.ExpiresAt.After(s.now()) {
@@ -701,7 +717,7 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		DailyBudgetMicro: pricing.USDToMicro(req.DailyBudgetUSD), RPM: req.RPM,
 		MaxOutputTokens: req.MaxOutputTokens,
 		AllowedModels:   req.AllowedModels, AllowedIPs: allowedIPs,
-		ExpiresAt: req.ExpiresAt,
+		ExpiresAt: req.ExpiresAt, PriceOverrides: priceOverrides,
 		CreatedAt: s.now(),
 	}
 	if err := s.store.CreateKey(r.Context(), key); err != nil {

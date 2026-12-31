@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/SamantaRaichand1/spendgate/internal/pricing"
 )
 
 func TestKeyExpired(t *testing.T) {
@@ -62,5 +64,26 @@ func TestMemoryUpsertPreservesExpiry(t *testing.T) {
 	got, _ = m.GetKeyByHash(ctx, key.Hash)
 	if got.ExpiresAt == nil || !got.ExpiresAt.Equal(later) {
 		t.Fatalf("expiry after explicit upsert = %v, want %v", got.ExpiresAt, later)
+	}
+}
+
+func TestMemoryUpsertPreservesPriceOverrides(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemory()
+	overrides := map[string]pricing.ModelPrice{"gpt-4o": {InputPer1M: 1, OutputPer1M: 4}}
+	key := Key{ID: NewID("key_"), Name: "negotiated", Hash: HashSecret("s3cret"),
+		Prefix: "sg-test", PriceOverrides: overrides, CreatedAt: time.Now()}
+	if err := m.CreateKey(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	boot := key
+	boot.ID = NewID("key_")
+	boot.PriceOverrides = nil
+	if err := m.UpsertKeyByHash(ctx, boot); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.GetKeyByHash(ctx, key.Hash)
+	if err != nil || got.PriceOverrides["gpt-4o"].OutputPer1M != 4 {
+		t.Fatalf("overrides after bootstrap upsert = %v %v, want preserved", got.PriceOverrides, err)
 	}
 }

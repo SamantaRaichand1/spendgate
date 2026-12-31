@@ -3,9 +3,12 @@ package store
 import (
 	"context"
 	"os"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/SamantaRaichand1/spendgate/internal/pricing"
 )
 
 // Integration test: set TEST_DATABASE_URL to a disposable Postgres.
@@ -34,7 +37,9 @@ func TestPostgresStore(t *testing.T) {
 		MaxOutputTokens: 2000,
 		AllowedModels:   []string{"gpt-4o-mini"},
 		AllowedIPs:      []string{"203.0.113.0/24"},
-		ExpiresAt:       &expiry, CreatedAt: time.Now()}
+		ExpiresAt:       &expiry,
+		PriceOverrides:  map[string]pricing.ModelPrice{"gpt-4o-mini": {InputPer1M: 0.1, OutputPer1M: 0.4}},
+		CreatedAt:       time.Now()}
 	if err := st.CreateKey(ctx, key); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +47,8 @@ func TestPostgresStore(t *testing.T) {
 	if err != nil || got.Name != "pg-test" || len(got.AllowedModels) != 1 ||
 		got.MaxOutputTokens != 2000 || len(got.AllowedIPs) != 1 ||
 		got.AllowedIPs[0] != "203.0.113.0/24" ||
-		got.ExpiresAt == nil || !got.ExpiresAt.Equal(expiry) {
+		got.ExpiresAt == nil || !got.ExpiresAt.Equal(expiry) ||
+		!reflect.DeepEqual(got.PriceOverrides, key.PriceOverrides) {
 		t.Fatalf("get key: %+v %v", got, err)
 	}
 	// Upsert updates budget without changing identity, and a
@@ -50,6 +56,7 @@ func TestPostgresStore(t *testing.T) {
 	key.MonthlyBudgetMicro = 20_000_000
 	key.ID = NewID("key_")
 	key.ExpiresAt = nil
+	key.PriceOverrides = nil
 	if err := st.UpsertKeyByHash(ctx, key); err != nil {
 		t.Fatal(err)
 	}
@@ -59,6 +66,9 @@ func TestPostgresStore(t *testing.T) {
 	}
 	if got.ExpiresAt == nil || !got.ExpiresAt.Equal(expiry) {
 		t.Fatalf("expiry after bootstrap upsert = %v, want %v", got.ExpiresAt, expiry)
+	}
+	if got.PriceOverrides["gpt-4o-mini"].InputPer1M != 0.1 {
+		t.Fatalf("price overrides after bootstrap upsert = %v, want preserved", got.PriceOverrides)
 	}
 	if err := st.RecordUsage(ctx, Usage{
 		ID: NewID("use_"), RequestID: "req_1", KeyID: got.ID, Model: "gpt-4o-mini",

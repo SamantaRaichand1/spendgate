@@ -104,6 +104,19 @@ rejected. Bootstrap (`SPENDGATE_KEYS`) keys carry no expiry, and a
 restart re-upsert preserves an expiry set via the admin API. See
 [docs/architecture.md](docs/architecture.md).
 
+A key may also set `price_overrides`
+(`{"model":{"input_per_1m":x,"output_per_1m":y}}`, admin API or
+dashboard) to replace the global price table for that key only —
+negotiated rates, internal transfer pricing, or pricing a model the
+global table does not know. Overrides govern both the reservation
+estimate and the settled ledger cost on both provider routes
+(Anthropic cache multipliers apply to the override input price), use
+the same exact-then-longest-prefix lookup (a base-model override
+covers dated snapshots), and a zero price counts as priced. Invalid
+overrides (negative, duplicate after lower-casing, >100 models) are
+rejected `400` at creation. Bootstrap keys carry no overrides, and a
+restart re-upsert preserves overrides set via the admin API.
+
 Unpriced models cost $0 and are flagged `estimated` in the ledger —
 configure prices for every model you allow. Built-in prices cover a
 few common models and are a starting point, not a guarantee: verify
