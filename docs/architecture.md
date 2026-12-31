@@ -43,6 +43,12 @@ dashboard / admin API ───────▶│  auth        │
    default `max_tokens` working; the response carries
    `X-Spendgate-Max-Output-Tokens` when a clamp happened.
    `count_tokens` is never clamped.
+   **Concurrency cap** — when the key sets `max_concurrent`, an
+   in-process per-key counter admits at most that many simultaneous
+   proxied requests; excess requests get `429 concurrency_limited`
+   before reserving budget. The slot is released when the handler
+   finishes (including streaming) or when the budget reservation
+   fails. Per-replica only: effective cap scales with replica count.
 5. **Budget reservation** — estimated cost (input ≈ body chars/4,
    output = `max_tokens` or `RESERVE_OUTPUT_TOKENS`, priced per model)
    is held against the key's remaining daily/monthly budget in the

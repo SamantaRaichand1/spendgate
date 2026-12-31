@@ -30,8 +30,12 @@ type Key struct {
 	// MaxOutputTokens caps generated tokens per request; <= 0 means
 	// unlimited. Requests asking for more are clamped to the cap
 	// before reaching the provider.
-	MaxOutputTokens int64    `json:"max_output_tokens"`
-	AllowedModels   []string `json:"allowed_models,omitempty"`
+	MaxOutputTokens int64 `json:"max_output_tokens"`
+	// MaxConcurrent caps simultaneous in-flight proxied requests
+	// for the key; <= 0 means unlimited. Enforcement is in-process
+	// (per replica), unlike budgets/rpm which are store-backed.
+	MaxConcurrent int      `json:"max_concurrent"`
+	AllowedModels []string `json:"allowed_models,omitempty"`
 	// AllowedIPs restricts which client IPs may use the key, as
 	// normalised CIDR prefixes (see NormalizeAllowedIPs). Empty
 	// means any source IP.
@@ -200,6 +204,10 @@ func (m *Memory) UpsertKeyByHash(ctx context.Context, k Key) error {
 	if id, ok := m.byHsh[k.Hash]; ok {
 		existing := m.keys[id]
 		k.ID, k.CreatedAt, k.Revoked = existing.ID, existing.CreatedAt, existing.Revoked
+		if k.MaxConcurrent == 0 {
+			// Bootstrap upserts carry no cap; preserve admin-set.
+			k.MaxConcurrent = existing.MaxConcurrent
+		}
 		if k.PriceOverrides == nil {
 			// Same preservation as expiry: bootstrap upserts carry
 			// no overrides.
