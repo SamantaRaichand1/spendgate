@@ -50,6 +50,10 @@ func Default() *Table {
 		"claude-sonnet-4":  {InputPer1M: 3.00, OutputPer1M: 15.00},
 		"claude-haiku-4-5": {InputPer1M: 1.00, OutputPer1M: 5.00},
 		"claude-haiku-3-5": {InputPer1M: 0.80, OutputPer1M: 4.00},
+		// Embedding models bill input tokens only; output rate unused.
+		"text-embedding-3-small": {InputPer1M: 0.02},
+		"text-embedding-3-large": {InputPer1M: 0.13},
+		"text-embedding-ada-002": {InputPer1M: 0.10},
 	})
 }
 

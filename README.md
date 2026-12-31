@@ -9,6 +9,9 @@ keys with hard monthly/daily budgets, rate limits and model allowlists,
 and records every request's cost in a ledger you can inspect.
 
 - OpenAI-compatible: point existing SDKs at spendgate, swap the key.
+  Chat completions and embeddings (`POST /v1/embeddings`, input-token
+  pricing, built-in `text-embedding-*` rates) share the same keys and
+  budgets, so RAG indexing spend is capped like chat spend.
 - Anthropic-native too: `POST /v1/messages` (plus `count_tokens`) with
   the same keys/budgets, `x-api-key` auth, Anthropic error envelopes,
   streaming usage from `message_start`/`message_delta`, and prompt-cache
@@ -147,7 +150,7 @@ against your provider.
 ## API
 
 Client (spendgate key as Bearer token or `x-api-key`):
-`POST /v1/chat/completions`, `GET /v1/models`, `POST /v1/messages`,
+`POST /v1/chat/completions`, `POST /v1/embeddings`, `GET /v1/models`, `POST /v1/messages`,
 `POST /v1/messages/count_tokens` (free: no budget, no ledger entry).
 Errors use the called provider's envelope — OpenAI codes
 `budget_exceeded` (402), `rate_limited` (429, with `Retry-After`),

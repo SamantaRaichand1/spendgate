@@ -120,7 +120,7 @@ func (s *Server) proxyMessages(w http.ResponseWriter, r *http.Request) {
 	if !s.anthropicConfigured(w) {
 		return
 	}
-	key, body, req, reservationID, priced, ok := s.prepareProxy(w, r, true, true)
+	key, body, req, reservationID, priced, ok := s.prepareProxy(w, r, proxyOptions{anthropic: true, withBudget: true})
 	if !ok {
 		return
 	}
@@ -267,7 +267,7 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 	if !s.anthropicConfigured(w) {
 		return
 	}
-	_, body, _, _, _, ok := s.prepareProxy(w, r, true, false)
+	_, body, _, _, _, ok := s.prepareProxy(w, r, proxyOptions{anthropic: true})
 	if !ok {
 		return
 	}
