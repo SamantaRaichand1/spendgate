@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.14.0 — 2027-01-01
+
+Patch keys in place: `PATCH /admin/keys/{id}` changes a key's name,
+USD/token budgets, rpm, output/concurrency caps, model/IP allowlists,
+expiry and price overrides without revoking it or redistributing a
+new secret — raising a budget mid-incident is now one call, effective
+on the next request. Omitted fields keep their stored values; a
+present field replaces it, so `0` removes a budget/limit and
+`"expires_at": null`, `"allowed_models": []`, `"allowed_ips": []`
+and `"price_overrides": {}` (or null) clear those settings. Unknown
+fields and null scalars are rejected (400) so typos cannot silently
+no-op; validation matches key creation. The secret, creation time
+and revoked state are not patchable — a revoked key stays revoked.
+Store gains `GetKey`/`UpdateKey` (memory + Postgres, identity columns
+preserved in SQL). README roadmap corrected (token budgets shipped
+in v0.13.0).
+
 ## v0.13.0 — 2027-01-01
 
 Per-key token budgets: a key may set `daily_token_budget` and/or

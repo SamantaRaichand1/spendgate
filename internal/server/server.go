@@ -90,6 +90,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/models", s.models)
 	mux.HandleFunc("POST /admin/keys", s.admin(s.createKey))
 	mux.HandleFunc("GET /admin/keys", s.admin(s.listKeys))
+	mux.HandleFunc("PATCH /admin/keys/{id}", s.admin(s.patchKey))
 	mux.HandleFunc("DELETE /admin/keys/{id}", s.admin(s.revokeKey))
 	mux.HandleFunc("GET /admin/usage", s.admin(s.listUsage))
 	mux.HandleFunc("GET /admin/usage/export", s.admin(s.exportUsage))
