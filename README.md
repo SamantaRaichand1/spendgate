@@ -71,8 +71,9 @@ curl -s localhost:8080/v1/messages -H "x-api-key: sg-..." \
 ```
 
 Open `http://localhost:8080/` for the dashboard (enter the admin
-token): month/today spend, per-key budget bars, key creation/revocation
-and recent requests. It works on mobile.
+token): month/today spend, per-key budget bars, key creation, editing
+(budgets/limits/allowlists/expiry in place, secret unchanged),
+revocation and recent requests. It works on mobile.
 
 ## How budget enforcement works
 
@@ -230,7 +231,6 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=d
 
 ## Roadmap
 
-Dashboard edit form for existing keys (the PATCH admin API already
-supports it); secret rotation with a grace period.
+Secret rotation with a grace period.
 
 MIT licensed. Built with AI assistance.

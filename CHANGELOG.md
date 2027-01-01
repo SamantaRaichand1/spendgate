@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.15.0 — 2027-01-02
+
+Dashboard edit form: each non-revoked key gets an Edit button that
+opens a form prefilled with its current name, USD/token budgets,
+rpm, output/concurrency caps, model/IP allowlists, expiry and price
+overrides, and saves through `PATCH /admin/keys/{id}` — raising a
+budget mid-incident no longer needs curl, and the secret never
+changes. Clearing a field (or setting it to 0) removes that
+budget/limit, matching the API's replace semantics. New
+`TestDashboardHasEditKeyForm` covers the served HTML wiring.
+
 ## v0.14.0 — 2027-01-01
 
 Patch keys in place: `PATCH /admin/keys/{id}` changes a key's name,
