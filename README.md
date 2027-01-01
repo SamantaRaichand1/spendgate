@@ -178,6 +178,12 @@ Errors use the called provider's envelope — OpenAI codes
 returns 503.
 
 Admin (Bearer `ADMIN_TOKEN`): `POST /admin/keys`, `GET /admin/keys`,
+`PATCH /admin/keys/{id}` (change budgets/limits in place — omitted
+fields keep their values, `0` removes a budget/limit,
+`"expires_at": null` / `"allowed_models": []` / `"allowed_ips": []` /
+`"price_overrides": {}` clear those settings, unknown fields are
+rejected, and the secret and revoked state cannot be changed, so
+raising a budget never means redistributing a key),
 `DELETE /admin/keys/{id}` (revoke), `GET /admin/usage?limit=100`,
 `GET /admin/summary`, `GET /admin/usage/export?format=csv|json&since=YYYY-MM-DD&until=YYYY-MM-DD&key_id=…&limit=10000`
 (chronological; date-only `until` includes that whole UTC day;
@@ -224,6 +230,7 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=d
 
 ## Roadmap
 
-Per-key monthly token budgets (input + output), alongside dollar budgets.
+Dashboard edit form for existing keys (the PATCH admin API already
+supports it); secret rotation with a grace period.
 
 MIT licensed. Built with AI assistance.

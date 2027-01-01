@@ -77,6 +77,34 @@ func TestPostgresStore(t *testing.T) {
 	if got.PriceOverrides["gpt-4o-mini"].InputPer1M != 0.1 {
 		t.Fatalf("price overrides after bootstrap upsert = %v, want preserved", got.PriceOverrides)
 	}
+	// GetKey/UpdateKey round-trip: mutable fields change (including
+	// clearing expiry and overrides), identity fields do not.
+	byID, err := st.GetKey(ctx, got.ID)
+	if err != nil || byID.Hash != key.Hash {
+		t.Fatalf("get key by id: %+v %v", byID, err)
+	}
+	byID.Name = "pg-test-renamed"
+	byID.MonthlyBudgetMicro = 30_000_000
+	byID.ExpiresAt = nil
+	byID.PriceOverrides = nil
+	byID.AllowedModels = nil
+	byID.Hash = "must-not-stick"
+	byID.Revoked = true // must not stick either
+	updated, err := st.UpdateKey(ctx, byID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Name != "pg-test-renamed" || updated.MonthlyBudgetMicro != 30_000_000 ||
+		updated.ExpiresAt != nil || updated.PriceOverrides != nil ||
+		len(updated.AllowedModels) != 0 || updated.Hash != key.Hash || updated.Revoked {
+		t.Fatalf("updated key = %+v", updated)
+	}
+	if _, err := st.GetKey(ctx, "key_missing"); err != ErrNotFound {
+		t.Fatalf("get missing key err = %v, want ErrNotFound", err)
+	}
+	if _, err := st.UpdateKey(ctx, Key{ID: "key_missing"}); err != ErrNotFound {
+		t.Fatalf("update missing key err = %v, want ErrNotFound", err)
+	}
 	if err := st.RecordUsage(ctx, Usage{
 		ID: NewID("use_"), RequestID: "req_1", KeyID: got.ID, Model: "gpt-4o-mini",
 		PromptTokens: 1000, CompletionTokens: 500, CostMicro: 450,
@@ -89,14 +117,14 @@ func TestPostgresStore(t *testing.T) {
 		t.Fatalf("totals %+v %v", totals, err)
 	}
 	entries, err := st.ListUsage(ctx, 5)
-	if err != nil || len(entries) == 0 || entries[0].KeyName != "pg-test" {
+	if err != nil || len(entries) == 0 || entries[0].KeyName != "pg-test-renamed" {
 		t.Fatalf("entries %+v %v", entries, err)
 	}
 	ranged, err := st.UsageInRange(ctx, UsageFilter{
 		KeyID: got.ID, Since: time.Now().Add(-time.Hour),
 		Until: time.Now().Add(time.Hour), Limit: 10,
 	})
-	if err != nil || len(ranged) != 1 || ranged[0].CostMicro != 450 || ranged[0].KeyName != "pg-test" {
+	if err != nil || len(ranged) != 1 || ranged[0].CostMicro != 450 || ranged[0].KeyName != "pg-test-renamed" {
 		t.Fatalf("UsageInRange %+v %v", ranged, err)
 	}
 	empty, err := st.UsageInRange(ctx, UsageFilter{

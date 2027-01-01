@@ -124,7 +124,16 @@ type Store interface {
 	CreateKey(ctx context.Context, k Key) error
 	UpsertKeyByHash(ctx context.Context, k Key) error
 	GetKeyByHash(ctx context.Context, hash string) (Key, error)
+	// GetKey returns the key with the given id, or ErrNotFound.
+	GetKey(ctx context.Context, id string) (Key, error)
 	ListKeys(ctx context.Context) ([]Key, error)
+	// UpdateKey replaces the mutable fields of the key with k.ID
+	// (name, budgets, limits, allowlists, expiry, price overrides)
+	// and returns the stored key. Hash, Prefix, CreatedAt and
+	// Revoked are preserved from the stored key whatever k carries,
+	// so a patch can never rotate the secret or un-revoke a key.
+	// ErrNotFound if no such key.
+	UpdateKey(ctx context.Context, k Key) (Key, error)
 	RevokeKey(ctx context.Context, id string) error
 	RecordUsage(ctx context.Context, u Usage) error
 	UsageForKey(ctx context.Context, keyID string, since time.Time) (Totals, error)
@@ -262,6 +271,29 @@ func (m *Memory) GetKeyByHash(_ context.Context, hash string) (Key, error) {
 		return Key{}, ErrNotFound
 	}
 	return m.keys[id], nil
+}
+
+func (m *Memory) GetKey(_ context.Context, id string) (Key, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	k, ok := m.keys[id]
+	if !ok {
+		return Key{}, ErrNotFound
+	}
+	return k, nil
+}
+
+func (m *Memory) UpdateKey(_ context.Context, k Key) (Key, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.keys[k.ID]
+	if !ok {
+		return Key{}, ErrNotFound
+	}
+	k.Hash, k.Prefix = existing.Hash, existing.Prefix
+	k.CreatedAt, k.Revoked = existing.CreatedAt, existing.Revoked
+	m.keys[k.ID] = k
+	return k, nil
 }
 
 func (m *Memory) ListKeys(_ context.Context) ([]Key, error) {

@@ -197,6 +197,32 @@ func (p *Postgres) GetKeyByHash(ctx context.Context, hash string) (Key, error) {
 		`SELECT `+keyCols+` FROM spendgate_keys WHERE hash=$1`, hash))
 }
 
+func (p *Postgres) GetKey(ctx context.Context, id string) (Key, error) {
+	return scanKey(p.pool.QueryRow(ctx,
+		`SELECT `+keyCols+` FROM spendgate_keys WHERE id=$1`, id))
+}
+
+func (p *Postgres) UpdateKey(ctx context.Context, k Key) (Key, error) {
+	overrides, err := overridesJSON(k)
+	if err != nil {
+		return Key{}, err
+	}
+	// Only mutable columns are set: hash/prefix/created_at/revoked
+	// keep their stored values whatever k carries. A nil
+	// PriceOverrides marshals to SQL NULL, clearing any override.
+	return scanKey(p.pool.QueryRow(ctx, `UPDATE spendgate_keys SET
+		name=$2, monthly_budget_micro=$3, daily_budget_micro=$4,
+		rpm=$5, max_output_tokens=$6, allowed_models=$7,
+		allowed_ips=$8, expires_at=$9, price_overrides=$10,
+		max_concurrent=$11, daily_token_budget=$12,
+		monthly_token_budget=$13
+		WHERE id=$1 RETURNING `+keyCols,
+		k.ID, k.Name, k.MonthlyBudgetMicro, k.DailyBudgetMicro,
+		k.RPM, k.MaxOutputTokens, nonNil(k.AllowedModels),
+		nonNil(k.AllowedIPs), k.ExpiresAt, overrides,
+		k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget))
+}
+
 func (p *Postgres) ListKeys(ctx context.Context) ([]Key, error) {
 	rows, err := p.pool.Query(ctx,
 		`SELECT `+keyCols+` FROM spendgate_keys ORDER BY created_at`)
