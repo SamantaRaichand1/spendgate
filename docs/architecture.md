@@ -58,7 +58,12 @@ dashboard / admin API ───────▶│  auth        │
    both pass against the same remaining budget. Holds carry an expiry
    (upstream timeout + margin, min 5m); a replica that dies
    mid-request frees its budget at expiry instead of wedging the key.
-   Exhausted budget → `402` and the upstream is never called.
+   Exhausted budget → `402` and the upstream is never called. The
+   same reservation also holds the estimated total tokens
+   (input estimate + output cap) against the key's optional
+   `daily_token_budget` / `monthly_token_budget`, settled from the
+   ledger's prompt + completion tokens; token exhaustion is
+   `402 token_budget_exceeded` (USD denial wins when both bind).
 5. **Proxy** — body forwarded unchanged except credentials (provider
    key substituted: Bearer for OpenAI-compatible, `x-api-key` for
    Anthropic, whose `anthropic-version`/`anthropic-beta` headers are

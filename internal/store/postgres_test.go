@@ -34,18 +34,19 @@ func TestPostgresStore(t *testing.T) {
 	expiry := time.Now().Add(24 * time.Hour).Truncate(time.Second)
 	key := Key{ID: NewID("key_"), Name: "pg-test", Hash: HashSecret(secret),
 		Prefix: secret[:10], MonthlyBudgetMicro: 10_000_000, RPM: 60,
-		MaxOutputTokens: 2000,
-		AllowedModels:   []string{"gpt-4o-mini"},
-		AllowedIPs:      []string{"203.0.113.0/24"},
-		ExpiresAt:       &expiry,
-		PriceOverrides:  map[string]pricing.ModelPrice{"gpt-4o-mini": {InputPer1M: 0.1, OutputPer1M: 0.4}},
-		CreatedAt:       time.Now()}
+		MaxOutputTokens: 2000, DailyTokenBudget: 2000, MonthlyTokenBudget: 100_000,
+		AllowedModels:  []string{"gpt-4o-mini"},
+		AllowedIPs:     []string{"203.0.113.0/24"},
+		ExpiresAt:      &expiry,
+		PriceOverrides: map[string]pricing.ModelPrice{"gpt-4o-mini": {InputPer1M: 0.1, OutputPer1M: 0.4}},
+		CreatedAt:      time.Now()}
 	if err := st.CreateKey(ctx, key); err != nil {
 		t.Fatal(err)
 	}
 	got, err := st.GetKeyByHash(ctx, key.Hash)
 	if err != nil || got.Name != "pg-test" || len(got.AllowedModels) != 1 ||
-		got.MaxOutputTokens != 2000 || len(got.AllowedIPs) != 1 ||
+		got.MaxOutputTokens != 2000 || got.DailyTokenBudget != 2000 ||
+		got.MonthlyTokenBudget != 100_000 || len(got.AllowedIPs) != 1 ||
 		got.AllowedIPs[0] != "203.0.113.0/24" ||
 		got.ExpiresAt == nil || !got.ExpiresAt.Equal(expiry) ||
 		!reflect.DeepEqual(got.PriceOverrides, key.PriceOverrides) {
@@ -57,6 +58,8 @@ func TestPostgresStore(t *testing.T) {
 	key.ID = NewID("key_")
 	key.ExpiresAt = nil
 	key.PriceOverrides = nil
+	key.DailyTokenBudget = 0
+	key.MonthlyTokenBudget = 0
 	if err := st.UpsertKeyByHash(ctx, key); err != nil {
 		t.Fatal(err)
 	}
@@ -66,6 +69,10 @@ func TestPostgresStore(t *testing.T) {
 	}
 	if got.ExpiresAt == nil || !got.ExpiresAt.Equal(expiry) {
 		t.Fatalf("expiry after bootstrap upsert = %v, want %v", got.ExpiresAt, expiry)
+	}
+	if got.DailyTokenBudget != 2000 || got.MonthlyTokenBudget != 100_000 {
+		t.Fatalf("token budgets after bootstrap upsert = %d/%d, want preserved 2000/100000",
+			got.DailyTokenBudget, got.MonthlyTokenBudget)
 	}
 	if got.PriceOverrides["gpt-4o-mini"].InputPer1M != 0.1 {
 		t.Fatalf("price overrides after bootstrap upsert = %v, want preserved", got.PriceOverrides)
@@ -97,6 +104,21 @@ func TestPostgresStore(t *testing.T) {
 	})
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("UsageInRange empty %+v %v", empty, err)
+	}
+	// Token budgets: 1500 settled tokens of a 2000 daily budget
+	// admit one capped hold, then refuse with DeniedTokenBudget.
+	tokReq := reserveReq(got.ID, 0, 0, 0, time.Now())
+	tokReq.EstimateTokens, tokReq.DailyTokenBudget = 600, 2000
+	if _, denied, err := st.TryReserve(ctx, tokReq); err != nil || denied != "" {
+		t.Fatalf("pg token reserve: denied=%q err=%v", denied, err)
+	}
+	tokReq2 := reserveReq(got.ID, 0, 0, 0, time.Now())
+	tokReq2.EstimateTokens, tokReq2.DailyTokenBudget = 1, 2000
+	if _, denied, err := st.TryReserve(ctx, tokReq2); err != nil || denied != DeniedTokenBudget {
+		t.Fatalf("pg exhausted token reserve: denied=%q err=%v", denied, err)
+	}
+	if err := st.ReleaseReservation(ctx, tokReq.ID); err != nil {
+		t.Fatal(err)
 	}
 	if err := st.RevokeKey(ctx, got.ID); err != nil {
 		t.Fatal(err)
@@ -132,12 +154,12 @@ func TestPostgresStore(t *testing.T) {
 				st = replica
 			}
 			req := reserveReq(got.ID, 300_000, 1_000_000, 0, now)
-			held, ok, err := st.TryReserve(ctx, req)
+			held, denied, err := st.TryReserve(ctx, req)
 			if err != nil {
 				t.Error(err)
 				return
 			}
-			if ok {
+			if denied == "" {
 				results <- held
 				ids <- req.ID
 			}
@@ -163,17 +185,17 @@ func TestPostgresStore(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, ok, err := st.TryReserve(ctx, reserveReq(got.ID, 900_000, 1_000_000, 0, now)); err != nil || !ok {
-		t.Fatalf("reserve after release: ok=%v err=%v", ok, err)
+	if _, denied, err := st.TryReserve(ctx, reserveReq(got.ID, 900_000, 1_000_000, 0, now)); err != nil || denied != "" {
+		t.Fatalf("reserve after release: denied=%q err=%v", denied, err)
 	}
 	// An expired hold is pruned and does not block.
 	expired := reserveReq(got.ID, 1_000_000, 0, 0, now)
 	expired.ExpiresAt = now.Add(-time.Minute)
-	if _, ok, err := st.TryReserve(ctx, expired); err != nil || !ok {
-		t.Fatalf("expired-hold setup: ok=%v err=%v", ok, err)
+	if _, denied, err := st.TryReserve(ctx, expired); err != nil || denied != "" {
+		t.Fatalf("expired-hold setup: denied=%q err=%v", denied, err)
 	}
-	if _, ok, err := replica.TryReserve(ctx, reserveReq(got.ID, 50_000, 1_000_000, 0, now)); err != nil || !ok {
-		t.Fatalf("reserve past expired hold: ok=%v err=%v", ok, err)
+	if _, denied, err := replica.TryReserve(ctx, reserveReq(got.ID, 50_000, 1_000_000, 0, now)); err != nil || denied != "" {
+		t.Fatalf("reserve past expired hold: denied=%q err=%v", denied, err)
 	}
 
 	// Shared rate limits: 50 concurrent hits split across the two

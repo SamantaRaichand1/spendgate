@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS spendgate_keys (
   expires_at TIMESTAMPTZ,
   price_overrides JSONB,
   max_concurrent INT NOT NULL DEFAULT 0,
+  daily_token_budget BIGINT NOT NULL DEFAULT 0,
+  monthly_token_budget BIGINT NOT NULL DEFAULT 0,
   revoked BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL
 );
@@ -50,6 +52,7 @@ CREATE TABLE IF NOT EXISTS spendgate_reservations (
   id TEXT PRIMARY KEY,
   key_id TEXT NOT NULL REFERENCES spendgate_keys(id),
   amount_micro BIGINT NOT NULL DEFAULT 0,
+  tokens BIGINT NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL,
   expires_at TIMESTAMPTZ NOT NULL
 );
@@ -71,6 +74,12 @@ ALTER TABLE spendgate_keys
   ADD COLUMN IF NOT EXISTS price_overrides JSONB;
 ALTER TABLE spendgate_keys
   ADD COLUMN IF NOT EXISTS max_concurrent INT NOT NULL DEFAULT 0;
+ALTER TABLE spendgate_keys
+  ADD COLUMN IF NOT EXISTS daily_token_budget BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE spendgate_keys
+  ADD COLUMN IF NOT EXISTS monthly_token_budget BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE spendgate_reservations
+  ADD COLUMN IF NOT EXISTS tokens BIGINT NOT NULL DEFAULT 0;
 `
 
 // Postgres is the durable Store. Migrations are idempotent DDL applied
@@ -108,14 +117,14 @@ func NewPostgres(ctx context.Context, url string) (*Postgres, error) {
 }
 
 const keyCols = `id, name, hash, prefix, monthly_budget_micro, daily_budget_micro,
-	rpm, max_output_tokens, allowed_models, allowed_ips, expires_at, price_overrides, max_concurrent, revoked, created_at`
+	rpm, max_output_tokens, allowed_models, allowed_ips, expires_at, price_overrides, max_concurrent, daily_token_budget, monthly_token_budget, revoked, created_at`
 
 func scanKey(row pgx.Row) (Key, error) {
 	var k Key
 	var overrides []byte
 	err := row.Scan(&k.ID, &k.Name, &k.Hash, &k.Prefix, &k.MonthlyBudgetMicro,
 		&k.DailyBudgetMicro, &k.RPM, &k.MaxOutputTokens, &k.AllowedModels, &k.AllowedIPs,
-		&k.ExpiresAt, &overrides, &k.MaxConcurrent, &k.Revoked, &k.CreatedAt)
+		&k.ExpiresAt, &overrides, &k.MaxConcurrent, &k.DailyTokenBudget, &k.MonthlyTokenBudget, &k.Revoked, &k.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Key{}, ErrNotFound
 	}
@@ -145,10 +154,10 @@ func (p *Postgres) CreateKey(ctx context.Context, k Key) error {
 		return err
 	}
 	_, err = p.pool.Exec(ctx, `INSERT INTO spendgate_keys (`+keyCols+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
 		k.ID, k.Name, k.Hash, k.Prefix, k.MonthlyBudgetMicro, k.DailyBudgetMicro,
 		k.RPM, k.MaxOutputTokens, nonNil(k.AllowedModels), nonNil(k.AllowedIPs),
-		k.ExpiresAt, overrides, k.MaxConcurrent, k.Revoked, k.CreatedAt)
+		k.ExpiresAt, overrides, k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget, k.Revoked, k.CreatedAt)
 	return err
 }
 
@@ -158,7 +167,7 @@ func (p *Postgres) UpsertKeyByHash(ctx context.Context, k Key) error {
 		return err
 	}
 	_, err = p.pool.Exec(ctx, `INSERT INTO spendgate_keys (`+keyCols+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
 		ON CONFLICT (hash) DO UPDATE SET name=EXCLUDED.name, prefix=EXCLUDED.prefix,
 		  monthly_budget_micro=EXCLUDED.monthly_budget_micro,
 		  daily_budget_micro=EXCLUDED.daily_budget_micro, rpm=EXCLUDED.rpm,
@@ -167,10 +176,12 @@ func (p *Postgres) UpsertKeyByHash(ctx context.Context, k Key) error {
 		  allowed_ips=EXCLUDED.allowed_ips,
 		  expires_at=COALESCE(EXCLUDED.expires_at, spendgate_keys.expires_at),
 		  price_overrides=COALESCE(EXCLUDED.price_overrides, spendgate_keys.price_overrides),
-		  max_concurrent=CASE WHEN EXCLUDED.max_concurrent=0 THEN spendgate_keys.max_concurrent ELSE EXCLUDED.max_concurrent END`,
+		  max_concurrent=CASE WHEN EXCLUDED.max_concurrent=0 THEN spendgate_keys.max_concurrent ELSE EXCLUDED.max_concurrent END,
+		  daily_token_budget=CASE WHEN EXCLUDED.daily_token_budget=0 THEN spendgate_keys.daily_token_budget ELSE EXCLUDED.daily_token_budget END,
+		  monthly_token_budget=CASE WHEN EXCLUDED.monthly_token_budget=0 THEN spendgate_keys.monthly_token_budget ELSE EXCLUDED.monthly_token_budget END`,
 		k.ID, k.Name, k.Hash, k.Prefix, k.MonthlyBudgetMicro, k.DailyBudgetMicro,
 		k.RPM, k.MaxOutputTokens, nonNil(k.AllowedModels), nonNil(k.AllowedIPs),
-		k.ExpiresAt, overrides, k.MaxConcurrent, k.Revoked, k.CreatedAt)
+		k.ExpiresAt, overrides, k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget, k.Revoked, k.CreatedAt)
 	return err
 }
 
@@ -304,72 +315,91 @@ func (p *Postgres) UsageInRange(ctx context.Context, f UsageFilter) ([]Usage, er
 // lock, so replicas sharing this database cannot both pass against
 // the same remaining budget. Expired holds (crashed replica, lost
 // release) are pruned for the key inside the same transaction.
-func (p *Postgres) TryReserve(ctx context.Context, req ReservationRequest) (int64, bool, error) {
+func (p *Postgres) TryReserve(ctx context.Context, req ReservationRequest) (int64, string, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
-		return 0, false, err
+		return 0, "", err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 	if _, err := tx.Exec(ctx,
 		`SELECT pg_advisory_xact_lock(hashtext($1))`, "spendgate:"+req.KeyID); err != nil {
-		return 0, false, err
+		return 0, "", err
 	}
 	if _, err := tx.Exec(ctx,
 		`DELETE FROM spendgate_reservations WHERE key_id=$1 AND expires_at <= $2`,
 		req.KeyID, req.Now); err != nil {
-		return 0, false, err
+		return 0, "", err
 	}
-	var heldTotal int64
+	var heldTotal, heldTokens int64
 	if err := tx.QueryRow(ctx,
-		`SELECT COALESCE(SUM(amount_micro),0) FROM spendgate_reservations
+		`SELECT COALESCE(SUM(amount_micro),0), COALESCE(SUM(tokens),0)
+		 FROM spendgate_reservations
 		 WHERE key_id=$1 AND expires_at > $2`, req.KeyID, req.Now).
-		Scan(&heldTotal); err != nil {
-		return 0, false, err
+		Scan(&heldTotal, &heldTokens); err != nil {
+		return 0, "", err
 	}
-	var remaining *int64 // nil = unlimited
-	for _, period := range []struct {
-		budget int64
-		since  time.Time
-	}{
-		{req.MonthlyBudgetMicro, req.MonthStart},
-		{req.DailyBudgetMicro, req.DayStart},
-	} {
-		if period.budget <= 0 {
-			continue
+	// remaining returns the tightest headroom across the monthly and
+	// daily budgets for one dimension, or nil when both are
+	// unlimited. settledSQL sums the ledger column(s) since $2.
+	remaining := func(budgets [2]int64, settledSQL string, held int64) (*int64, error) {
+		var left *int64
+		for i, since := range [2]time.Time{req.MonthStart, req.DayStart} {
+			if budgets[i] <= 0 {
+				continue
+			}
+			var settled int64
+			if err := tx.QueryRow(ctx, settledSQL, req.KeyID, since).Scan(&settled); err != nil {
+				return nil, err
+			}
+			v := budgets[i] - settled - held
+			if left == nil || v < *left {
+				left = &v
+			}
 		}
-		var spent int64
-		if err := tx.QueryRow(ctx,
-			`SELECT COALESCE(SUM(cost_micro),0) FROM spendgate_usage
-			 WHERE key_id=$1 AND created_at >= $2`, req.KeyID, period.since).
-			Scan(&spent); err != nil {
-			return 0, false, err
-		}
-		left := period.budget - spent - heldTotal
-		if remaining == nil || left < *remaining {
-			v := left
-			remaining = &v
-		}
+		return left, nil
 	}
-	if remaining != nil && *remaining <= 0 {
-		return 0, false, tx.Commit(ctx)
+	usdLeft, err := remaining([2]int64{req.MonthlyBudgetMicro, req.DailyBudgetMicro},
+		`SELECT COALESCE(SUM(cost_micro),0) FROM spendgate_usage
+		 WHERE key_id=$1 AND created_at >= $2`, heldTotal)
+	if err != nil {
+		return 0, "", err
+	}
+	if usdLeft != nil && *usdLeft <= 0 {
+		return 0, DeniedBudget, tx.Commit(ctx)
+	}
+	tokLeft, err := remaining([2]int64{req.MonthlyTokenBudget, req.DailyTokenBudget},
+		`SELECT COALESCE(SUM(prompt_tokens + completion_tokens),0) FROM spendgate_usage
+		 WHERE key_id=$1 AND created_at >= $2`, heldTokens)
+	if err != nil {
+		return 0, "", err
+	}
+	if tokLeft != nil && *tokLeft <= 0 {
+		return 0, DeniedTokenBudget, tx.Commit(ctx)
 	}
 	held := req.EstimateMicro
-	if remaining != nil && held > *remaining {
-		held = *remaining
+	if usdLeft != nil && held > *usdLeft {
+		held = *usdLeft
 	}
 	if held < 0 {
 		held = 0
 	}
+	heldTok := req.EstimateTokens
+	if tokLeft != nil && heldTok > *tokLeft {
+		heldTok = *tokLeft
+	}
+	if heldTok < 0 {
+		heldTok = 0
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO spendgate_reservations
-		(id, key_id, amount_micro, created_at, expires_at)
-		VALUES ($1,$2,$3,$4,$5)`,
-		req.ID, req.KeyID, held, req.Now, req.ExpiresAt); err != nil {
-		return 0, false, err
+		(id, key_id, amount_micro, tokens, created_at, expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6)`,
+		req.ID, req.KeyID, held, heldTok, req.Now, req.ExpiresAt); err != nil {
+		return 0, "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, false, err
+		return 0, "", err
 	}
-	return held, true, nil
+	return held, "", nil
 }
 
 func (p *Postgres) ReleaseReservation(ctx context.Context, id string) error {

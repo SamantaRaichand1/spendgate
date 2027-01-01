@@ -101,6 +101,16 @@ client cannot monopolise the upstream. Unlike budgets and `rpm`, the
 concurrency cap is enforced in-process per replica — with N replicas
 the effective cap is `max_concurrent` × N. `count_tokens` does not
 consume a slot.
+A key may also set `daily_token_budget` and/or `monthly_token_budget`:
+a hard cap on total tokens (prompt + completion, cache tokens
+included) per UTC day / calendar month, enforced through the same
+store-backed reservation as the USD budgets — so volume is bounded
+even for unpriced models or negotiated rates. Exhaustion is refused
+with `402 token_budget_exceeded` in the provider's error envelope
+before the upstream is called; when both budgets are exhausted the
+USD `budget_exceeded` is reported. The admin key list reports
+`daily_tokens` / `monthly_tokens` against the caps, and bootstrap
+re-upserts preserve token budgets set via the admin API.
 A key may also set `allowed_ips` (IPs or CIDR prefixes): requests from
 any other source are refused `403 ip_not_allowed` before rate limiting
 or budgeting, so a leaked key is useless outside its network. The
