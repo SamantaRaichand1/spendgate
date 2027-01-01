@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.13.0 — 2027-01-01
+
+Per-key token budgets: a key may set `daily_token_budget` and/or
+`monthly_token_budget` (admin API or dashboard) to cap total tokens
+(prompt + completion, cache tokens included) per UTC day / calendar
+month. Enforcement rides the existing budget reservation — the
+estimated tokens are held in the store alongside the USD estimate,
+serialised per key across replicas with Postgres, and settled from
+the ledger — so volume is bounded even on unpriced models.
+Exhaustion is `402 token_budget_exceeded` in the provider's error
+envelope before the upstream is called (USD `budget_exceeded` wins
+when both bind). The admin key list reports `daily_tokens` /
+`monthly_tokens`; Postgres gains idempotent token-budget and
+reservation-token columns, and bootstrap re-upserts preserve
+admin-set token budgets.
+
 ## v0.12.0 — 2027-01-01
 
 Per-key concurrency caps: a key may set `max_concurrent` (admin API or

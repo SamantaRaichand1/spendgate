@@ -34,8 +34,15 @@ type Key struct {
 	// MaxConcurrent caps simultaneous in-flight proxied requests
 	// for the key; <= 0 means unlimited. Enforcement is in-process
 	// (per replica), unlike budgets/rpm which are store-backed.
-	MaxConcurrent int      `json:"max_concurrent"`
-	AllowedModels []string `json:"allowed_models,omitempty"`
+	MaxConcurrent int `json:"max_concurrent"`
+	// DailyTokenBudget / MonthlyTokenBudget cap total tokens
+	// (prompt + completion, cache tokens included in prompt) per
+	// UTC day / calendar month; <= 0 means unlimited. Enforced
+	// through the same reservation as the USD budgets, so a key
+	// can be bounded by volume even on unpriced models.
+	DailyTokenBudget   int64    `json:"daily_token_budget"`
+	MonthlyTokenBudget int64    `json:"monthly_token_budget"`
+	AllowedModels      []string `json:"allowed_models,omitempty"`
 	// AllowedIPs restricts which client IPs may use the key, as
 	// normalised CIDR prefixes (see NormalizeAllowedIPs). Empty
 	// means any source IP.
@@ -102,6 +109,11 @@ type ReservationRequest struct {
 	EstimateMicro      int64
 	MonthlyBudgetMicro int64
 	DailyBudgetMicro   int64
+	// EstimateTokens is the estimated total tokens for the request,
+	// held against the token budgets (<= 0 budget = unlimited).
+	EstimateTokens     int64
+	MonthlyTokenBudget int64
+	DailyTokenBudget   int64
 	MonthStart         time.Time
 	DayStart           time.Time
 	Now                time.Time
@@ -119,13 +131,16 @@ type Store interface {
 	ListUsage(ctx context.Context, limit int) ([]Usage, error)
 	UsageInRange(ctx context.Context, f UsageFilter) ([]Usage, error)
 	// TryReserve atomically checks settled spend plus all live
-	// reservations for the key against its budgets and, if anything
-	// remains, records a hold of min(estimate, remaining). It returns
-	// the held amount and ok=false (no hold recorded) when the budget
-	// is exhausted. With Postgres the check is serialised per key
-	// across replicas, so concurrent requests on different replicas
+	// reservations for the key against its USD and token budgets
+	// and, if anything remains, records a hold of
+	// min(estimate, remaining) in each dimension. It returns the
+	// held micro-USD and a denial reason ("" = reserved,
+	// DeniedBudget / DeniedTokenBudget = exhausted, no hold
+	// recorded; USD is reported first when both are exhausted).
+	// With Postgres the check is serialised per key across
+	// replicas, so concurrent requests on different replicas
 	// cannot both pass against the same remaining budget.
-	TryReserve(ctx context.Context, req ReservationRequest) (held int64, ok bool, err error)
+	TryReserve(ctx context.Context, req ReservationRequest) (held int64, denied string, err error)
 	// ReleaseReservation drops a hold. Idempotent: releasing an
 	// unknown or already-expired reservation is not an error.
 	ReleaseReservation(ctx context.Context, id string) error
@@ -177,9 +192,16 @@ type Memory struct {
 	hits  map[string][]time.Time       // rate-limit hits by key id
 }
 
+// Denial reasons returned by TryReserve.
+const (
+	DeniedBudget      = "budget"
+	DeniedTokenBudget = "token_budget"
+)
+
 type memoryReservation struct {
 	keyID     string
 	amount    int64
+	tokens    int64
 	expiresAt time.Time
 }
 
@@ -207,6 +229,12 @@ func (m *Memory) UpsertKeyByHash(ctx context.Context, k Key) error {
 		if k.MaxConcurrent == 0 {
 			// Bootstrap upserts carry no cap; preserve admin-set.
 			k.MaxConcurrent = existing.MaxConcurrent
+		}
+		if k.DailyTokenBudget == 0 {
+			k.DailyTokenBudget = existing.DailyTokenBudget
+		}
+		if k.MonthlyTokenBudget == 0 {
+			k.MonthlyTokenBudget = existing.MonthlyTokenBudget
 		}
 		if k.PriceOverrides == nil {
 			// Same preservation as expiry: bootstrap upserts carry
@@ -320,13 +348,13 @@ func (m *Memory) UsageInRange(_ context.Context, f UsageFilter) ([]Usage, error)
 	return out, nil
 }
 
-func (m *Memory) TryReserve(_ context.Context, req ReservationRequest) (int64, bool, error) {
+func (m *Memory) TryReserve(_ context.Context, req ReservationRequest) (int64, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// Prune expired holds and sum the live ones for this key. A hold
 	// counts against both periods, matching the pre-multi-replica
 	// in-process behaviour.
-	var heldTotal int64
+	var heldTotal, heldTokens int64
 	for id, r := range m.res {
 		if !r.expiresAt.After(req.Now) {
 			delete(m.res, id)
@@ -334,43 +362,64 @@ func (m *Memory) TryReserve(_ context.Context, req ReservationRequest) (int64, b
 		}
 		if r.keyID == req.KeyID {
 			heldTotal += r.amount
+			heldTokens += r.tokens
 		}
 	}
-	var remaining *int64 // nil = unlimited
-	for _, period := range []struct {
-		budget int64
-		since  time.Time
-	}{
-		{req.MonthlyBudgetMicro, req.MonthStart},
-		{req.DailyBudgetMicro, req.DayStart},
-	} {
-		if period.budget <= 0 {
-			continue
-		}
-		var spent int64
-		for _, u := range m.usage {
-			if u.KeyID == req.KeyID && !u.CreatedAt.Before(period.since) {
-				spent += u.CostMicro
+	remaining := func(budgets [2]int64, settled func(since time.Time) int64, held int64) *int64 {
+		var left *int64 // nil = unlimited
+		for i, since := range [2]time.Time{req.MonthStart, req.DayStart} {
+			if budgets[i] <= 0 {
+				continue
+			}
+			v := budgets[i] - settled(since) - held
+			if left == nil || v < *left {
+				left = &v
 			}
 		}
-		left := period.budget - spent - heldTotal
-		if remaining == nil || left < *remaining {
-			v := left
-			remaining = &v
-		}
+		return left
 	}
-	if remaining != nil && *remaining <= 0 {
-		return 0, false, nil
+	usdLeft := remaining([2]int64{req.MonthlyBudgetMicro, req.DailyBudgetMicro},
+		func(since time.Time) int64 {
+			var spent int64
+			for _, u := range m.usage {
+				if u.KeyID == req.KeyID && !u.CreatedAt.Before(since) {
+					spent += u.CostMicro
+				}
+			}
+			return spent
+		}, heldTotal)
+	if usdLeft != nil && *usdLeft <= 0 {
+		return 0, DeniedBudget, nil
+	}
+	tokLeft := remaining([2]int64{req.MonthlyTokenBudget, req.DailyTokenBudget},
+		func(since time.Time) int64 {
+			var used int64
+			for _, u := range m.usage {
+				if u.KeyID == req.KeyID && !u.CreatedAt.Before(since) {
+					used += u.PromptTokens + u.CompletionTokens
+				}
+			}
+			return used
+		}, heldTokens)
+	if tokLeft != nil && *tokLeft <= 0 {
+		return 0, DeniedTokenBudget, nil
 	}
 	held := req.EstimateMicro
-	if remaining != nil && held > *remaining {
-		held = *remaining
+	if usdLeft != nil && held > *usdLeft {
+		held = *usdLeft
 	}
 	if held < 0 {
 		held = 0
 	}
-	m.res[req.ID] = memoryReservation{keyID: req.KeyID, amount: held, expiresAt: req.ExpiresAt}
-	return held, true, nil
+	heldTok := req.EstimateTokens
+	if tokLeft != nil && heldTok > *tokLeft {
+		heldTok = *tokLeft
+	}
+	if heldTok < 0 {
+		heldTok = 0
+	}
+	m.res[req.ID] = memoryReservation{keyID: req.KeyID, amount: held, tokens: heldTok, expiresAt: req.ExpiresAt}
+	return held, "", nil
 }
 
 func (m *Memory) ReleaseReservation(_ context.Context, id string) error {

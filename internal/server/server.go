@@ -227,7 +227,7 @@ func dayStart(t time.Time) time.Time {
 // reserve holds an estimate against the key's daily/monthly budgets
 // in the store until settle, so the hold is visible to every replica
 // sharing the store. Returns the reservation id to settle.
-func (s *Server) reserve(ctx context.Context, key store.Key, estimateMicro int64) (string, error) {
+func (s *Server) reserve(ctx context.Context, key store.Key, estimateMicro, estimateTokens int64) (string, error) {
 	now := s.now()
 	// The hold must outlive the upstream call (the HTTP client timeout
 	// bounds it, streaming included) plus ledger write and release.
@@ -238,23 +238,30 @@ func (s *Server) reserve(ctx context.Context, key store.Key, estimateMicro int64
 		ttl = 5 * time.Minute
 	}
 	id := store.NewID("res_")
-	_, ok, err := s.store.TryReserve(ctx, store.ReservationRequest{
+	_, denied, err := s.store.TryReserve(ctx, store.ReservationRequest{
 		ID: id, KeyID: key.ID, EstimateMicro: estimateMicro,
 		MonthlyBudgetMicro: key.MonthlyBudgetMicro,
 		DailyBudgetMicro:   key.DailyBudgetMicro,
+		EstimateTokens:     estimateTokens,
+		MonthlyTokenBudget: key.MonthlyTokenBudget,
+		DailyTokenBudget:   key.DailyTokenBudget,
 		MonthStart:         monthStart(now), DayStart: dayStart(now),
 		Now: now, ExpiresAt: now.Add(ttl),
 	})
 	if err != nil {
 		return "", err
 	}
-	if !ok {
+	switch denied {
+	case store.DeniedBudget:
 		return "", errBudgetExceeded
+	case store.DeniedTokenBudget:
+		return "", errTokenBudgetExceeded
 	}
 	return id, nil
 }
 
 var errBudgetExceeded = errors.New("budget exceeded")
+var errTokenBudgetExceeded = errors.New("token budget exceeded")
 
 // settle releases a reservation. It runs after the ledger write, so
 // there is no window where neither the hold nor the settled cost
@@ -473,14 +480,20 @@ func (s *Server) prepareProxy(w http.ResponseWriter, r *http.Request,
 			outTokens = key.MaxOutputTokens
 		}
 	}
-	estimate, priced := s.pricesFor(key).CostMicro(req.Model, int64(len(body))/4+1, outTokens)
-	reservationID, err = s.reserve(r.Context(), key, estimate)
+	inTokens := int64(len(body))/4 + 1
+	estimate, priced := s.pricesFor(key).CostMicro(req.Model, inTokens, outTokens)
+	reservationID, err = s.reserve(r.Context(), key, estimate, inTokens+outTokens)
 	if err != nil {
 		release()
 	}
 	if errors.Is(err, errBudgetExceeded) {
 		writeProxyError(w, anthropic, http.StatusPaymentRequired, "budget_exceeded",
 			fmt.Sprintf("budget exceeded for key %q", key.Name))
+		return key, nil, req, "", priced, false, release
+	}
+	if errors.Is(err, errTokenBudgetExceeded) {
+		writeProxyError(w, anthropic, http.StatusPaymentRequired, "token_budget_exceeded",
+			fmt.Sprintf("token budget exceeded for key %q", key.Name))
 		return key, nil, req, "", priced, false, release
 	}
 	if err != nil {
@@ -717,14 +730,18 @@ func (s *Server) admin(next http.HandlerFunc) http.HandlerFunc {
 }
 
 type createKeyRequest struct {
-	Name             string   `json:"name"`
-	MonthlyBudgetUSD float64  `json:"monthly_budget_usd"`
-	DailyBudgetUSD   float64  `json:"daily_budget_usd"`
-	RPM              int      `json:"rpm"`
-	MaxOutputTokens  int64    `json:"max_output_tokens"`
-	MaxConcurrent    int      `json:"max_concurrent"`
-	AllowedModels    []string `json:"allowed_models"`
-	AllowedIPs       []string `json:"allowed_ips"`
+	Name             string  `json:"name"`
+	MonthlyBudgetUSD float64 `json:"monthly_budget_usd"`
+	DailyBudgetUSD   float64 `json:"daily_budget_usd"`
+	RPM              int     `json:"rpm"`
+	MaxOutputTokens  int64   `json:"max_output_tokens"`
+	MaxConcurrent    int     `json:"max_concurrent"`
+	// DailyTokenBudget / MonthlyTokenBudget cap total tokens per
+	// UTC day / calendar month; 0 means unlimited.
+	DailyTokenBudget   int64    `json:"daily_token_budget"`
+	MonthlyTokenBudget int64    `json:"monthly_token_budget"`
+	AllowedModels      []string `json:"allowed_models"`
+	AllowedIPs         []string `json:"allowed_ips"`
 	// ExpiresAt is an optional RFC 3339 timestamp after which the
 	// key stops authenticating. Omit for a key that never expires.
 	ExpiresAt *time.Time `json:"expires_at"`
@@ -736,9 +753,9 @@ type createKeyRequest struct {
 func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 	var req createKeyRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil ||
-		strings.TrimSpace(req.Name) == "" || req.MonthlyBudgetUSD < 0 || req.DailyBudgetUSD < 0 || req.RPM < 0 || req.MaxOutputTokens < 0 || req.MaxConcurrent < 0 {
+		strings.TrimSpace(req.Name) == "" || req.MonthlyBudgetUSD < 0 || req.DailyBudgetUSD < 0 || req.RPM < 0 || req.MaxOutputTokens < 0 || req.MaxConcurrent < 0 || req.DailyTokenBudget < 0 || req.MonthlyTokenBudget < 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request",
-			"name is required; budgets, rpm, max_output_tokens and max_concurrent must be non-negative")
+			"name is required; budgets, token budgets, rpm, max_output_tokens and max_concurrent must be non-negative")
 		return
 	}
 	allowedIPs, err := store.NormalizeAllowedIPs(req.AllowedIPs)
@@ -769,6 +786,7 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		Prefix: secret[:10], MonthlyBudgetMicro: pricing.USDToMicro(req.MonthlyBudgetUSD),
 		DailyBudgetMicro: pricing.USDToMicro(req.DailyBudgetUSD), RPM: req.RPM,
 		MaxOutputTokens: req.MaxOutputTokens, MaxConcurrent: req.MaxConcurrent,
+		DailyTokenBudget: req.DailyTokenBudget, MonthlyTokenBudget: req.MonthlyTokenBudget,
 		AllowedModels: req.AllowedModels, AllowedIPs: allowedIPs,
 		ExpiresAt: req.ExpiresAt, PriceOverrides: priceOverrides,
 		CreatedAt: s.now(),
@@ -789,6 +807,8 @@ type keyView struct {
 	MonthlySpentUSD float64 `json:"monthly_spent_usd"`
 	DailySpentUSD   float64 `json:"daily_spent_usd"`
 	RequestsMonth   int64   `json:"requests_this_month"`
+	MonthlyTokens   int64   `json:"monthly_tokens"`
+	DailyTokens     int64   `json:"daily_tokens"`
 }
 
 func (s *Server) keyViews(ctx context.Context) ([]keyView, error) {
@@ -810,7 +830,9 @@ func (s *Server) keyViews(ctx context.Context) ([]keyView, error) {
 		out = append(out, keyView{Key: k,
 			MonthlySpentUSD: pricing.MicroToUSD(month.CostMicro),
 			DailySpentUSD:   pricing.MicroToUSD(day.CostMicro),
-			RequestsMonth:   month.Requests})
+			RequestsMonth:   month.Requests,
+			MonthlyTokens:   month.PromptTokens + month.CompletionTokens,
+			DailyTokens:     day.PromptTokens + day.CompletionTokens})
 	}
 	return out, nil
 }
