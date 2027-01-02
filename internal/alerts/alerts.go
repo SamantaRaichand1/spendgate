@@ -118,13 +118,16 @@ func ForecastCrossed(budgetMicro int64, pct int, beforeProjected, afterProjected
 		afterProjected*100 >= budgetMicro*int64(pct)
 }
 
-// Dispatcher POSTs events as JSON to one webhook URL.
+// Dispatcher POSTs events as JSON to a webhook URL: the default
+// URL given to New (the global ALERT_WEBHOOK_URL, possibly empty),
+// or a per-event destination passed to EnqueueTo (a key's own
+// alert_overrides.webhook_url).
 type Dispatcher struct {
 	url    string
 	secret string
 	client *http.Client
 	log    *slog.Logger
-	queue  chan Event
+	queue  chan delivery
 	done   chan struct{}
 	// retryDelays is a field so tests can shrink it.
 	retryDelays []time.Duration
@@ -134,7 +137,7 @@ func New(url, secret string, log *slog.Logger) *Dispatcher {
 	d := &Dispatcher{
 		url: url, secret: secret, log: log,
 		client:      &http.Client{Timeout: 5 * time.Second},
-		queue:       make(chan Event, 64),
+		queue:       make(chan delivery, 64),
 		done:        make(chan struct{}),
 		retryDelays: []time.Duration{time.Second, 5 * time.Second, 25 * time.Second},
 	}
@@ -142,10 +145,27 @@ func New(url, secret string, log *slog.Logger) *Dispatcher {
 	return d
 }
 
-// Enqueue queues an event without blocking; a full queue drops it.
-func (d *Dispatcher) Enqueue(e Event) {
+// delivery is one queued event plus where it goes.
+type delivery struct {
+	url   string
+	event Event
+}
+
+// Enqueue queues an event for the default URL without blocking; a
+// full queue drops it.
+func (d *Dispatcher) Enqueue(e Event) { d.EnqueueTo(d.url, e) }
+
+// EnqueueTo queues an event for a specific destination URL (a
+// key's own webhook, replacing the default for that key) without
+// blocking; a full queue drops it. An empty URL drops the event:
+// it means alerts are muted for that key, or no webhook is
+// configured at all.
+func (d *Dispatcher) EnqueueTo(url string, e Event) {
+	if url == "" {
+		return
+	}
 	select {
-	case d.queue <- e:
+	case d.queue <- delivery{url: url, event: e}:
 	default:
 		d.log.Warn("alert webhook queue full, dropping event",
 			"event_id", e.ID, "key", e.KeyName, "type", e.Type)
@@ -164,19 +184,20 @@ func (d *Dispatcher) Close(ctx context.Context) {
 
 func (d *Dispatcher) run() {
 	defer close(d.done)
-	for e := range d.queue {
-		d.deliver(e)
+	for dl := range d.queue {
+		d.deliver(dl)
 	}
 }
 
-func (d *Dispatcher) deliver(e Event) {
+func (d *Dispatcher) deliver(dl delivery) {
+	e := dl.event
 	body, err := json.Marshal(e)
 	if err != nil {
 		d.log.Error("alert webhook marshal", "err", err, "event_id", e.ID)
 		return
 	}
 	for attempt := 0; ; attempt++ {
-		err = d.post(body, e.ID)
+		err = d.post(dl.url, body, e.ID)
 		if err == nil {
 			return
 		}
@@ -191,10 +212,10 @@ func (d *Dispatcher) deliver(e Event) {
 	}
 }
 
-func (d *Dispatcher) post(body []byte, eventID string) error {
+func (d *Dispatcher) post(url string, body []byte, eventID string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

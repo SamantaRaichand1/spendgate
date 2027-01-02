@@ -74,12 +74,13 @@ func run(log *slog.Logger) error {
 		defer cancel()
 		handler.Close(ctx)
 	}()
-	if cfg.AlertWebhookURL != "" {
-		log.Info("budget alerts enabled", "thresholds_pct", cfg.AlertThresholds,
-			"anomaly_multiplier", cfg.AnomalyMultiplier,
-			"anomaly_baseline_days", cfg.AnomalyBaselineDays,
-			"forecast_alert_pct", cfg.ForecastAlertPct)
-	}
+	// Alerts can also go to a key's own alert_overrides.webhook_url
+	// with no global webhook configured, so log the settings either
+	// way and say whether a global destination exists.
+	log.Info("budget alerts enabled", "global_webhook", cfg.AlertWebhookURL != "",
+		"anomaly_multiplier", cfg.AnomalyMultiplier,
+		"anomaly_baseline_days", cfg.AnomalyBaselineDays,
+		"forecast_alert_pct", cfg.ForecastAlertPct)
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           handler.Handler(),

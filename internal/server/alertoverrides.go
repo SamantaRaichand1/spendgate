@@ -13,6 +13,7 @@ import (
 // that only sets anomaly_multiplier still gets the global baseline
 // window and floor).
 type alertSettings struct {
+	webhookURL          string
 	budgetThresholds    []int
 	forecastAlertPct    int
 	anomalyMultiplier   float64
@@ -22,6 +23,7 @@ type alertSettings struct {
 
 func (s *Server) alertSettingsFor(key store.Key) alertSettings {
 	out := alertSettings{
+		webhookURL:          s.cfg.AlertWebhookURL,
 		budgetThresholds:    s.cfg.AlertThresholds,
 		forecastAlertPct:    s.cfg.ForecastAlertPct,
 		anomalyMultiplier:   s.cfg.AnomalyMultiplier,
@@ -43,6 +45,12 @@ func (s *Server) alertSettingsFor(key store.Key) alertSettings {
 	}
 	if o.AnomalyBaselineDays != nil {
 		out.anomalyBaselineDays = *o.AnomalyBaselineDays
+	}
+	if o.WebhookURL != nil {
+		// The key's own endpoint replaces the global one for
+		// this key's events; an explicit empty string mutes
+		// the key's alerts entirely.
+		out.webhookURL = *o.WebhookURL
 	}
 	if o.BudgetThresholds != nil {
 		// An explicit empty list disables budget-threshold alerts

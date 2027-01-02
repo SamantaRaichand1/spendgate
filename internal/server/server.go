@@ -42,8 +42,10 @@ type Server struct {
 	// with Postgres strict budget and rpm enforcement hold across
 	// replicas. See docs/architecture.md.
 
-	// Budget-alert webhook (nil when ALERT_WEBHOOK_URL is unset).
-	// alertMu serialises ledger write + threshold check so concurrent
+	// Budget-alert webhook dispatcher. Always created: a key with
+	// its own alert_overrides.webhook_url receives alerts even
+	// when the global ALERT_WEBHOOK_URL is unset. alertMu
+	// serialises ledger write + threshold check so concurrent
 	// requests cannot double-fire or skip a crossing.
 	alerter *alerts.Dispatcher
 	alertMu sync.Mutex
@@ -62,17 +64,13 @@ func New(cfg config.Config, st store.Store, prices *pricing.Table, log *slog.Log
 		now:      time.Now,
 		inFlight: map[string]int{},
 	}
-	if cfg.AlertWebhookURL != "" {
-		s.alerter = alerts.New(cfg.AlertWebhookURL, cfg.AlertWebhookSecret, log)
-	}
+	s.alerter = alerts.New(cfg.AlertWebhookURL, cfg.AlertWebhookSecret, log)
 	return s
 }
 
 // Close drains pending budget-alert webhooks. Call after HTTP shutdown.
 func (s *Server) Close(ctx context.Context) {
-	if s.alerter != nil {
-		s.alerter.Close(ctx)
-	}
+	s.alerter.Close(ctx)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -673,7 +671,11 @@ func (s *Server) record(r *http.Request, key store.Key, model string, u usage,
 	// Ledger writes must not fail the client request, but must be loud.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if s.alerter != nil && costMicro > 0 {
+	// Alerts run only when this key has somewhere to send them:
+	// its own webhook_url, else the global ALERT_WEBHOOK_URL. An
+	// explicit empty webhook_url mutes the key.
+	alertsOn := costMicro > 0 && s.alertSettingsFor(key).webhookURL != ""
+	if alertsOn {
 		// Serialise write + crossing check: before/after totals are
 		// only exact if no other request records in between.
 		s.alertMu.Lock()
@@ -683,7 +685,7 @@ func (s *Server) record(r *http.Request, key store.Key, model string, u usage,
 		s.log.Error("record usage", "err", err, "request_id", entry.RequestID)
 		return
 	}
-	if s.alerter != nil && costMicro > 0 {
+	if alertsOn {
 		s.checkBudgetAlerts(ctx, key, costMicro)
 		s.checkAnomalyAlert(ctx, key, costMicro)
 		s.checkForecastAlert(ctx, key, costMicro)
@@ -693,6 +695,7 @@ func (s *Server) record(r *http.Request, key store.Key, model string, u usage,
 // checkBudgetAlerts enqueues a webhook event for each daily/monthly
 // threshold this request's cost crossed. Caller holds alertMu.
 func (s *Server) checkBudgetAlerts(ctx context.Context, key store.Key, costMicro int64) {
+	settings := s.alertSettingsFor(key)
 	now := s.now()
 	for _, period := range []struct {
 		name   string
@@ -711,8 +714,8 @@ func (s *Server) checkBudgetAlerts(ctx context.Context, key store.Key, costMicro
 			continue
 		}
 		after := totals.CostMicro
-		for _, pct := range alerts.Crossed(period.budget, after-costMicro, after, s.alertSettingsFor(key).budgetThresholds) {
-			s.alerter.Enqueue(alerts.Event{
+		for _, pct := range alerts.Crossed(period.budget, after-costMicro, after, settings.budgetThresholds) {
+			s.alerter.EnqueueTo(settings.webhookURL, alerts.Event{
 				ID: store.NewID("evt_"), Type: "budget_threshold",
 				KeyID: key.ID, KeyName: key.Name, Period: period.name,
 				ThresholdPct: pct, BudgetMicroUSD: period.budget,
@@ -757,7 +760,7 @@ func (s *Server) checkAnomalyAlert(ctx context.Context, key store.Key, costMicro
 		settings.anomalyMinMicroUSD, after-costMicro, after) {
 		return
 	}
-	s.alerter.Enqueue(alerts.Event{
+	s.alerter.EnqueueTo(settings.webhookURL, alerts.Event{
 		ID: store.NewID("evt_"), Type: "spend_anomaly",
 		KeyID: key.ID, KeyName: key.Name, Period: "daily",
 		SpentMicroUSD: after, PeriodStart: today, CreatedAt: now,
