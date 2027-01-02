@@ -45,6 +45,12 @@ type Config struct {
 	AnomalyMultiplier   float64
 	AnomalyMinMicroUSD  int64
 	AnomalyBaselineDays int
+	// ForecastAlertPct is the percent of a key's monthly budget its
+	// projected month-end spend must cross to fire a budget_forecast
+	// event on the alert webhook (default 100: projected to exceed
+	// the budget). 0 disables forecast alerts; values above 100
+	// alert only on severe overruns, below 100 give earlier warning.
+	ForecastAlertPct int
 	// TrustProxyHeaders makes per-key IP allowlists evaluate the
 	// first X-Forwarded-For entry instead of the TCP peer. Only
 	// enable behind a proxy that sets/overwrites that header;
@@ -74,6 +80,7 @@ func FromEnv() (Config, error) {
 		AnomalyMultiplier:   3,
 		AnomalyMinMicroUSD:  1_000_000, // $1
 		AnomalyBaselineDays: 7,
+		ForecastAlertPct:    100,
 	}
 	if v := os.Getenv("PORT"); v != "" {
 		c.Addr = ":" + v
@@ -128,6 +135,13 @@ func FromEnv() (Config, error) {
 			return c, fmt.Errorf("ANOMALY_BASELINE_DAYS must be an integer in 1..90")
 		}
 		c.AnomalyBaselineDays = n
+	}
+	if v := os.Getenv("FORECAST_ALERT_PCT"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 1000 {
+			return c, fmt.Errorf("FORECAST_ALERT_PCT must be an integer in 0..1000 (0 disables)")
+		}
+		c.ForecastAlertPct = n
 	}
 	if v := os.Getenv("TRUST_PROXY_HEADERS"); v != "" {
 		if c.TrustProxyHeaders, err = strconv.ParseBool(v); err != nil {

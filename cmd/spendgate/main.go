@@ -77,7 +77,8 @@ func run(log *slog.Logger) error {
 	if cfg.AlertWebhookURL != "" {
 		log.Info("budget alerts enabled", "thresholds_pct", cfg.AlertThresholds,
 			"anomaly_multiplier", cfg.AnomalyMultiplier,
-			"anomaly_baseline_days", cfg.AnomalyBaselineDays)
+			"anomaly_baseline_days", cfg.AnomalyBaselineDays,
+			"forecast_alert_pct", cfg.ForecastAlertPct)
 	}
 	srv := &http.Server{
 		Addr:              cfg.Addr,

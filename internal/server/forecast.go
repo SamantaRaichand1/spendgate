@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/SamantaRaichand1/spendgate/internal/alerts"
 	"github.com/SamantaRaichand1/spendgate/internal/store"
 )
 
@@ -149,6 +150,55 @@ func (s *Server) forecastFor(ctx context.Context, key store.Key, monthSpent int6
 	}
 	return computeForecast(now, key.MonthlyBudgetMicro, monthSpent,
 		trailing.CostMicro, key.CreatedAt), nil
+}
+
+// checkForecastAlert enqueues one budget_forecast event when this
+// request pushed the key's projected month-end spend across
+// ForecastAlertPct percent of its monthly budget. The "before"
+// projection is the same forecast recomputed at the same instant
+// with this request's cost removed from both ledger sums (the cost
+// was just recorded, so it sits in both the month and the trailing
+// window), which makes the crossing exact under alertMu without
+// storing alert state: restarts do not re-fire a projection already
+// over the line, and steady spending over the line does not
+// re-alert. A projection that later falls back under the line (time
+// passing, velocity dropping) and re-crosses fires again — see
+// alerts.ForecastCrossed. Caller holds alertMu.
+func (s *Server) checkForecastAlert(ctx context.Context, key store.Key, costMicro int64) {
+	if s.cfg.ForecastAlertPct <= 0 || key.MonthlyBudgetMicro <= 0 {
+		return
+	}
+	now := s.now()
+	month, err := s.store.UsageForKey(ctx, key.ID, monthStart(now))
+	if err != nil {
+		s.log.Error("forecast alert totals", "err", err, "key", key.Name)
+		return
+	}
+	trailing, err := s.store.UsageForKey(ctx, key.ID,
+		now.AddDate(0, 0, -forecastWindowDays))
+	if err != nil {
+		s.log.Error("forecast alert totals", "err", err, "key", key.Name)
+		return
+	}
+	after := computeForecast(now, key.MonthlyBudgetMicro,
+		month.CostMicro, trailing.CostMicro, key.CreatedAt)
+	before := computeForecast(now, key.MonthlyBudgetMicro,
+		month.CostMicro-costMicro, trailing.CostMicro-costMicro, key.CreatedAt)
+	if !alerts.ForecastCrossed(key.MonthlyBudgetMicro, s.cfg.ForecastAlertPct,
+		before.ProjectedMonthEndMicroUSD, after.ProjectedMonthEndMicroUSD) {
+		return
+	}
+	s.alerter.Enqueue(alerts.Event{
+		ID: store.NewID("evt_"), Type: "budget_forecast",
+		KeyID: key.ID, KeyName: key.Name, Period: "monthly",
+		ThresholdPct: s.cfg.ForecastAlertPct, BudgetMicroUSD: key.MonthlyBudgetMicro,
+		SpentMicroUSD: month.CostMicro, PeriodStart: monthStart(now), CreatedAt: now,
+		ProjectedMonthEndMicroUSD: after.ProjectedMonthEndMicroUSD,
+		DailyVelocityMicroUSD:     after.DailyVelocityMicroUSD,
+		ForecastBasis:             after.Basis,
+		Confidence:                after.Confidence,
+		BudgetExhaustionAt:        after.BudgetExhaustionAt,
+	})
 }
 
 // keyForecast serves GET /admin/keys/{id}/forecast.

@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.19.0 — 2027-01-02
+
+Forecast alert webhook (roadmap done): the alert webhook now also
+receives one `budget_forecast` event when a key's projected
+month-end spend crosses `FORECAST_ALERT_PCT` percent of its monthly
+budget (default 100 — a projected overrun, while there is still
+month left to act; below 100 warns earlier, above 100 alerts only
+on severe overruns, 0 disables). The crossing is ledger-derived:
+the forecast is recomputed at the same instant with and without
+the triggering request's cost, under the same serialisation as the
+other alert checks, so restarts do not re-fire and steady spending
+over the line does not re-alert. A projection that falls back under
+the line and later re-crosses fires again. Events carry
+`threshold_pct`, `budget_micro_usd`, month-to-date
+`spent_micro_usd`, `projected_month_end_micro_usd`,
+`daily_velocity_micro_usd`, `forecast_basis`, `confidence` and
+`budget_exhaustion_at` when applicable. Unlimited-budget keys never
+fire.
+
 ## v0.18.0 — 2027-01-02
 
 Per-key budget forecast (roadmap done): `GET /admin/keys/{id}/forecast`

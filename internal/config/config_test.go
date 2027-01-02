@@ -91,3 +91,28 @@ func TestAnomalyConfigFromEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestForecastAlertConfigFromEnv(t *testing.T) {
+	t.Setenv("UPSTREAM_API_KEY", "sk-test")
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ForecastAlertPct != 100 {
+		t.Fatalf("default ForecastAlertPct = %d, want 100", c.ForecastAlertPct)
+	}
+	t.Setenv("FORECAST_ALERT_PCT", "80")
+	if c, err = FromEnv(); err != nil || c.ForecastAlertPct != 80 {
+		t.Fatalf("FORECAST_ALERT_PCT=80: %+v, %v", c.ForecastAlertPct, err)
+	}
+	t.Setenv("FORECAST_ALERT_PCT", "0")
+	if c, err = FromEnv(); err != nil || c.ForecastAlertPct != 0 {
+		t.Fatalf("FORECAST_ALERT_PCT=0: %+v, %v", c.ForecastAlertPct, err)
+	}
+	for _, bad := range []string{"-1", "1001", "soon"} {
+		t.Setenv("FORECAST_ALERT_PCT", bad)
+		if _, err := FromEnv(); err == nil {
+			t.Fatalf("expected error for FORECAST_ALERT_PCT=%s", bad)
+		}
+	}
+}

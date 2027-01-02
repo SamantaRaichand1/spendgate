@@ -1,5 +1,5 @@
-// Package alerts delivers budget-threshold and spend-anomaly webhook
-// notifications.
+// Package alerts delivers budget-threshold, spend-anomaly and
+// budget-forecast webhook notifications.
 //
 // Delivery is asynchronous and bounded: events go through a fixed-size
 // queue drained by one worker, so a slow or dead webhook endpoint can
@@ -25,9 +25,13 @@ import (
 )
 
 // Event is one alert for one key: a budget-threshold crossing
-// (Type "budget_threshold", ThresholdPct/BudgetMicroUSD set) or a
+// (Type "budget_threshold", ThresholdPct/BudgetMicroUSD set), a
 // spend anomaly (Type "spend_anomaly", Multiplier/BaselineDailyMicroUSD/
-// BaselineDays set, Period "daily").
+// BaselineDays set, Period "daily"), or a budget-forecast crossing
+// (Type "budget_forecast", Period "monthly", ThresholdPct is the
+// percent of the monthly budget the projected month-end spend
+// crossed, ProjectedMonthEndMicroUSD/DailyVelocityMicroUSD/
+// ForecastBasis/Confidence set).
 type Event struct {
 	ID             string    `json:"id"`
 	Type           string    `json:"type"`
@@ -43,6 +47,15 @@ type Event struct {
 	Multiplier            float64 `json:"multiplier,omitempty"`
 	BaselineDailyMicroUSD int64   `json:"baseline_daily_micro_usd,omitempty"`
 	BaselineDays          int     `json:"baseline_days,omitempty"`
+	// Budget-forecast fields (omitted on other event types).
+	// SpentMicroUSD is month-to-date settled spend;
+	// ProjectedMonthEndMicroUSD is the projection that crossed
+	// ThresholdPct of BudgetMicroUSD.
+	ProjectedMonthEndMicroUSD int64      `json:"projected_month_end_micro_usd,omitempty"`
+	DailyVelocityMicroUSD     int64      `json:"daily_velocity_micro_usd,omitempty"`
+	ForecastBasis             string     `json:"forecast_basis,omitempty"`
+	Confidence                string     `json:"confidence,omitempty"`
+	BudgetExhaustionAt        *time.Time `json:"budget_exhaustion_at,omitempty"`
 }
 
 // Crossed returns the thresholds (percent of budget) that spending moved
@@ -87,6 +100,22 @@ func AnomalyThreshold(baselineDailyMicro int64, multiplier float64, minMicro int
 func AnomalyCrossed(baselineDailyMicro int64, multiplier float64, minMicro, beforeMicro, afterMicro int64) bool {
 	threshold := AnomalyThreshold(baselineDailyMicro, multiplier, minMicro)
 	return threshold > 0 && beforeMicro < threshold && afterMicro >= threshold
+}
+
+// ForecastCrossed reports whether the projected month-end spend
+// moved across pct percent of the monthly budget with this request:
+// before projected below the line, after at or above it. Unlike
+// actual spend, a projection is not monotonic — it can fall back
+// below the line as time passes or velocity drops, and a later
+// re-crossing fires again. That is deliberate: each event means
+// "at current velocity this key will pass pct% of its budget",
+// which is news again after a period back under the line.
+func ForecastCrossed(budgetMicro int64, pct int, beforeProjected, afterProjected int64) bool {
+	if budgetMicro <= 0 || pct <= 0 {
+		return false
+	}
+	return beforeProjected*100 < budgetMicro*int64(pct) &&
+		afterProjected*100 >= budgetMicro*int64(pct)
 }
 
 // Dispatcher POSTs events as JSON to one webhook URL.

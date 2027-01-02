@@ -119,3 +119,26 @@ func TestAnomalyCrossed(t *testing.T) {
 		}
 	}
 }
+
+func TestForecastCrossed(t *testing.T) {
+	cases := []struct {
+		budget, before, after int64
+		pct                   int
+		want                  bool
+	}{
+		{1000, 999, 1000, 100, true},   // reaches 100% of budget
+		{1000, 1000, 1500, 100, false}, // already over: no re-fire
+		{1000, 500, 799, 80, false},    // still under 80%
+		{1000, 500, 800, 80, true},     // early-warning line
+		{1000, 1199, 1200, 120, true},  // severe-overrun line
+		{1000, 900, 800, 100, false},   // projection fell: no event
+		{0, 0, 1000, 100, false},       // unlimited budget
+		{1000, 0, 1000, 0, false},      // disabled
+	}
+	for _, c := range cases {
+		if got := ForecastCrossed(c.budget, c.pct, c.before, c.after); got != c.want {
+			t.Errorf("ForecastCrossed(%d, %d, %d, %d) = %v, want %v",
+				c.budget, c.pct, c.before, c.after, got, c.want)
+		}
+	}
+}
