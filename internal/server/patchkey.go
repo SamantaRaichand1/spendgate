@@ -17,8 +17,8 @@ import (
 // The body is a partial create-key object. Omitted fields keep their
 // stored values; a field that is present replaces the stored value,
 // so 0 removes a budget/limit and "expires_at": null,
-// "allowed_models": [], "allowed_ips": [] and "price_overrides": {}
-// (or null) clear those settings. Unknown fields are rejected so a
+// "allowed_models": [], "allowed_ips": [], "price_overrides": {}
+// and "alert_overrides": {} (or null) clear those settings. Unknown fields are rejected so a
 // typo cannot silently no-op. The secret, creation time and revoked
 // state cannot be changed here: a revoked key stays revoked.
 func (s *Server) patchKey(w http.ResponseWriter, r *http.Request) {
@@ -184,6 +184,23 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		key.PriceOverrides = normalised
+	}
+
+	if raw, present := fields["alert_overrides"]; present {
+		delete(fields, "alert_overrides")
+		var overrides *store.AlertOverrides
+		if string(raw) != "null" {
+			if err := json.Unmarshal(raw, &overrides); err != nil {
+				invalid("alert_overrides must be an object of alert settings")
+				return
+			}
+		}
+		normalised, err := store.NormalizeAlertOverrides(overrides)
+		if err != nil {
+			invalid(err.Error())
+			return
+		}
+		key.AlertOverrides = normalised
 	}
 
 	if len(fields) > 0 {

@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS spendgate_keys (
   created_at TIMESTAMPTZ NOT NULL,
   previous_hash TEXT,
   previous_prefix TEXT NOT NULL DEFAULT '',
-  previous_expires_at TIMESTAMPTZ
+  previous_expires_at TIMESTAMPTZ,
+  alert_overrides JSONB
 );
 CREATE TABLE IF NOT EXISTS spendgate_usage (
   id TEXT PRIMARY KEY,
@@ -89,6 +90,8 @@ ALTER TABLE spendgate_keys
   ADD COLUMN IF NOT EXISTS previous_prefix TEXT NOT NULL DEFAULT '';
 ALTER TABLE spendgate_keys
   ADD COLUMN IF NOT EXISTS previous_expires_at TIMESTAMPTZ;
+ALTER TABLE spendgate_keys
+  ADD COLUMN IF NOT EXISTS alert_overrides JSONB;
 CREATE UNIQUE INDEX IF NOT EXISTS spendgate_keys_previous_hash
   ON spendgate_keys (previous_hash) WHERE previous_hash IS NOT NULL;
 `
@@ -128,16 +131,16 @@ func NewPostgres(ctx context.Context, url string) (*Postgres, error) {
 }
 
 const keyCols = `id, name, hash, prefix, monthly_budget_micro, daily_budget_micro,
-	rpm, max_output_tokens, allowed_models, allowed_ips, expires_at, price_overrides, max_concurrent, daily_token_budget, monthly_token_budget, revoked, created_at, previous_hash, previous_prefix, previous_expires_at`
+	rpm, max_output_tokens, allowed_models, allowed_ips, expires_at, price_overrides, max_concurrent, daily_token_budget, monthly_token_budget, revoked, created_at, previous_hash, previous_prefix, previous_expires_at, alert_overrides`
 
 func scanKey(row pgx.Row) (Key, error) {
 	var k Key
-	var overrides []byte
+	var overrides, alertOverrides []byte
 	var previousHash *string
 	err := row.Scan(&k.ID, &k.Name, &k.Hash, &k.Prefix, &k.MonthlyBudgetMicro,
 		&k.DailyBudgetMicro, &k.RPM, &k.MaxOutputTokens, &k.AllowedModels, &k.AllowedIPs,
 		&k.ExpiresAt, &overrides, &k.MaxConcurrent, &k.DailyTokenBudget, &k.MonthlyTokenBudget, &k.Revoked, &k.CreatedAt,
-		&previousHash, &k.PreviousPrefix, &k.PreviousExpiresAt)
+		&previousHash, &k.PreviousPrefix, &k.PreviousExpiresAt, &alertOverrides)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Key{}, ErrNotFound
 	}
@@ -146,6 +149,11 @@ func scanKey(row pgx.Row) (Key, error) {
 	}
 	if previousHash != nil {
 		k.PreviousHash = *previousHash
+	}
+	if len(alertOverrides) > 0 {
+		if err := json.Unmarshal(alertOverrides, &k.AlertOverrides); err != nil {
+			return k, fmt.Errorf("decode alert_overrides: %w", err)
+		}
 	}
 	if len(overrides) > 0 {
 		if err := json.Unmarshal(overrides, &k.PriceOverrides); err != nil {
@@ -164,17 +172,30 @@ func overridesJSON(k Key) ([]byte, error) {
 	return json.Marshal(k.PriceOverrides)
 }
 
+// alertOverridesJSON marshals alert overrides for the JSONB column;
+// nil stays SQL NULL so the upsert can preserve an admin-set value.
+func alertOverridesJSON(k Key) ([]byte, error) {
+	if k.AlertOverrides == nil {
+		return nil, nil
+	}
+	return json.Marshal(k.AlertOverrides)
+}
+
 func (p *Postgres) CreateKey(ctx context.Context, k Key) error {
 	overrides, err := overridesJSON(k)
 	if err != nil {
 		return err
 	}
+	alertOverrides, err := alertOverridesJSON(k)
+	if err != nil {
+		return err
+	}
 	_, err = p.pool.Exec(ctx, `INSERT INTO spendgate_keys (`+keyCols+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
 		k.ID, k.Name, k.Hash, k.Prefix, k.MonthlyBudgetMicro, k.DailyBudgetMicro,
 		k.RPM, k.MaxOutputTokens, nonNil(k.AllowedModels), nonNil(k.AllowedIPs),
 		k.ExpiresAt, overrides, k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget, k.Revoked, k.CreatedAt,
-		nullable(k.PreviousHash), k.PreviousPrefix, k.PreviousExpiresAt)
+		nullable(k.PreviousHash), k.PreviousPrefix, k.PreviousExpiresAt, alertOverrides)
 	return err
 }
 
@@ -191,6 +212,10 @@ func (p *Postgres) UpsertKeyByHash(ctx context.Context, k Key) error {
 	if err != nil {
 		return err
 	}
+	alertOverrides, err := alertOverridesJSON(k)
+	if err != nil {
+		return err
+	}
 	// Bootstrap secret rotated out into previous_hash: update the
 	// same key's settings but never resurrect it as current.
 	tag, err := p.pool.Exec(ctx, `UPDATE spendgate_keys SET name=$2,
@@ -200,11 +225,13 @@ func (p *Postgres) UpsertKeyByHash(ctx context.Context, k Key) error {
 		  price_overrides=COALESCE($10, price_overrides),
 		  max_concurrent=CASE WHEN $11=0 THEN max_concurrent ELSE $11 END,
 		  daily_token_budget=CASE WHEN $12=0 THEN daily_token_budget ELSE $12 END,
-		  monthly_token_budget=CASE WHEN $13=0 THEN monthly_token_budget ELSE $13 END
+		  monthly_token_budget=CASE WHEN $13=0 THEN monthly_token_budget ELSE $13 END,
+		  alert_overrides=COALESCE($14, alert_overrides)
 		WHERE previous_hash=$1`,
 		k.Hash, k.Name, k.MonthlyBudgetMicro, k.DailyBudgetMicro, k.RPM,
 		k.MaxOutputTokens, nonNil(k.AllowedModels), nonNil(k.AllowedIPs),
-		k.ExpiresAt, overrides, k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget)
+		k.ExpiresAt, overrides, k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget,
+		alertOverrides)
 	if err != nil {
 		return err
 	}
@@ -212,7 +239,7 @@ func (p *Postgres) UpsertKeyByHash(ctx context.Context, k Key) error {
 		return nil
 	}
 	_, err = p.pool.Exec(ctx, `INSERT INTO spendgate_keys (`+keyCols+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
 		ON CONFLICT (hash) DO UPDATE SET name=EXCLUDED.name, prefix=EXCLUDED.prefix,
 		  monthly_budget_micro=EXCLUDED.monthly_budget_micro,
 		  daily_budget_micro=EXCLUDED.daily_budget_micro, rpm=EXCLUDED.rpm,
@@ -223,11 +250,12 @@ func (p *Postgres) UpsertKeyByHash(ctx context.Context, k Key) error {
 		  price_overrides=COALESCE(EXCLUDED.price_overrides, spendgate_keys.price_overrides),
 		  max_concurrent=CASE WHEN EXCLUDED.max_concurrent=0 THEN spendgate_keys.max_concurrent ELSE EXCLUDED.max_concurrent END,
 		  daily_token_budget=CASE WHEN EXCLUDED.daily_token_budget=0 THEN spendgate_keys.daily_token_budget ELSE EXCLUDED.daily_token_budget END,
-		  monthly_token_budget=CASE WHEN EXCLUDED.monthly_token_budget=0 THEN spendgate_keys.monthly_token_budget ELSE EXCLUDED.monthly_token_budget END`,
+		  monthly_token_budget=CASE WHEN EXCLUDED.monthly_token_budget=0 THEN spendgate_keys.monthly_token_budget ELSE EXCLUDED.monthly_token_budget END,
+		  alert_overrides=COALESCE(EXCLUDED.alert_overrides, spendgate_keys.alert_overrides)`,
 		k.ID, k.Name, k.Hash, k.Prefix, k.MonthlyBudgetMicro, k.DailyBudgetMicro,
 		k.RPM, k.MaxOutputTokens, nonNil(k.AllowedModels), nonNil(k.AllowedIPs),
 		k.ExpiresAt, overrides, k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget, k.Revoked, k.CreatedAt,
-		nullable(k.PreviousHash), k.PreviousPrefix, k.PreviousExpiresAt)
+		nullable(k.PreviousHash), k.PreviousPrefix, k.PreviousExpiresAt, alertOverrides)
 	return err
 }
 
@@ -253,20 +281,26 @@ func (p *Postgres) UpdateKey(ctx context.Context, k Key) (Key, error) {
 	if err != nil {
 		return Key{}, err
 	}
+	alertOverrides, err := alertOverridesJSON(k)
+	if err != nil {
+		return Key{}, err
+	}
 	// Only mutable columns are set: hash/prefix/created_at/revoked
-	// keep their stored values whatever k carries. A nil
-	// PriceOverrides marshals to SQL NULL, clearing any override.
+	// keep their stored values whatever k carries. Nil
+	// PriceOverrides/AlertOverrides marshal to SQL NULL, clearing
+	// any override.
 	return scanKey(p.pool.QueryRow(ctx, `UPDATE spendgate_keys SET
 		name=$2, monthly_budget_micro=$3, daily_budget_micro=$4,
 		rpm=$5, max_output_tokens=$6, allowed_models=$7,
 		allowed_ips=$8, expires_at=$9, price_overrides=$10,
 		max_concurrent=$11, daily_token_budget=$12,
-		monthly_token_budget=$13
+		monthly_token_budget=$13, alert_overrides=$14
 		WHERE id=$1 RETURNING `+keyCols,
 		k.ID, k.Name, k.MonthlyBudgetMicro, k.DailyBudgetMicro,
 		k.RPM, k.MaxOutputTokens, nonNil(k.AllowedModels),
 		nonNil(k.AllowedIPs), k.ExpiresAt, overrides,
-		k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget))
+		k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget,
+		alertOverrides))
 }
 
 func (p *Postgres) ListKeys(ctx context.Context) ([]Key, error) {

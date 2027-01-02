@@ -1,0 +1,46 @@
+package server
+
+import (
+	"github.com/SamantaRaichand1/spendgate/internal/pricing"
+	"github.com/SamantaRaichand1/spendgate/internal/store"
+)
+
+// alertSettings is the effective forecast/anomaly configuration for
+// one key: the global config with the key's AlertOverrides applied
+// field by field. A set override wins even when it disables the
+// alert (0) or enables one the operator disabled globally; unset
+// fields inherit the global value (including its defaults, so a key
+// that only sets anomaly_multiplier still gets the global baseline
+// window and floor).
+type alertSettings struct {
+	forecastAlertPct    int
+	anomalyMultiplier   float64
+	anomalyMinMicroUSD  int64
+	anomalyBaselineDays int
+}
+
+func (s *Server) alertSettingsFor(key store.Key) alertSettings {
+	out := alertSettings{
+		forecastAlertPct:    s.cfg.ForecastAlertPct,
+		anomalyMultiplier:   s.cfg.AnomalyMultiplier,
+		anomalyMinMicroUSD:  s.cfg.AnomalyMinMicroUSD,
+		anomalyBaselineDays: s.cfg.AnomalyBaselineDays,
+	}
+	o := key.AlertOverrides
+	if o == nil {
+		return out
+	}
+	if o.ForecastAlertPct != nil {
+		out.forecastAlertPct = *o.ForecastAlertPct
+	}
+	if o.AnomalyMultiplier != nil {
+		out.anomalyMultiplier = *o.AnomalyMultiplier
+	}
+	if o.AnomalyMinUSD != nil {
+		out.anomalyMinMicroUSD = pricing.USDToMicro(*o.AnomalyMinUSD)
+	}
+	if o.AnomalyBaselineDays != nil {
+		out.anomalyBaselineDays = *o.AnomalyBaselineDays
+	}
+	return out
+}

@@ -59,6 +59,10 @@ type Key struct {
 	// It can price models the global table does not know. Nil means
 	// global pricing only.
 	PriceOverrides map[string]pricing.ModelPrice `json:"price_overrides,omitempty"`
+	// AlertOverrides replaces individual global forecast/anomaly
+	// alert settings for this key (see AlertOverrides). Nil means
+	// the key follows the global configuration exactly.
+	AlertOverrides *AlertOverrides `json:"alert_overrides,omitempty"`
 	// PreviousHash is the hash of the secret replaced by the most
 	// recent rotation. It keeps authenticating until
 	// PreviousExpiresAt (the grace period) so clients can be
@@ -285,6 +289,9 @@ func (m *Memory) UpsertKeyByHash(ctx context.Context, k Key) error {
 			// Same preservation as expiry: bootstrap upserts carry
 			// no overrides.
 			k.PriceOverrides = existing.PriceOverrides
+		}
+		if k.AlertOverrides == nil {
+			k.AlertOverrides = existing.AlertOverrides
 		}
 		if k.ExpiresAt == nil {
 			// Bootstrap upserts carry no expiry; keep one set via

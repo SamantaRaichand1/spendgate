@@ -165,7 +165,11 @@ func (s *Server) forecastFor(ctx context.Context, key store.Key, monthSpent int6
 // passing, velocity dropping) and re-crosses fires again — see
 // alerts.ForecastCrossed. Caller holds alertMu.
 func (s *Server) checkForecastAlert(ctx context.Context, key store.Key, costMicro int64) {
-	if s.cfg.ForecastAlertPct <= 0 || key.MonthlyBudgetMicro <= 0 {
+	// Effective threshold: the key's alert override wins over the
+	// global FORECAST_ALERT_PCT, including 0 (disabled for this
+	// key) or a value that enables the alert for this key alone.
+	thresholdPct := s.alertSettingsFor(key).forecastAlertPct
+	if thresholdPct <= 0 || key.MonthlyBudgetMicro <= 0 {
 		return
 	}
 	now := s.now()
@@ -184,14 +188,14 @@ func (s *Server) checkForecastAlert(ctx context.Context, key store.Key, costMicr
 		month.CostMicro, trailing.CostMicro, key.CreatedAt)
 	before := computeForecast(now, key.MonthlyBudgetMicro,
 		month.CostMicro-costMicro, trailing.CostMicro-costMicro, key.CreatedAt)
-	if !alerts.ForecastCrossed(key.MonthlyBudgetMicro, s.cfg.ForecastAlertPct,
+	if !alerts.ForecastCrossed(key.MonthlyBudgetMicro, thresholdPct,
 		before.ProjectedMonthEndMicroUSD, after.ProjectedMonthEndMicroUSD) {
 		return
 	}
 	s.alerter.Enqueue(alerts.Event{
 		ID: store.NewID("evt_"), Type: "budget_forecast",
 		KeyID: key.ID, KeyName: key.Name, Period: "monthly",
-		ThresholdPct: s.cfg.ForecastAlertPct, BudgetMicroUSD: key.MonthlyBudgetMicro,
+		ThresholdPct: thresholdPct, BudgetMicroUSD: key.MonthlyBudgetMicro,
 		SpentMicroUSD: month.CostMicro, PeriodStart: monthStart(now), CreatedAt: now,
 		ProjectedMonthEndMicroUSD: after.ProjectedMonthEndMicroUSD,
 		DailyVelocityMicroUSD:     after.DailyVelocityMicroUSD,
