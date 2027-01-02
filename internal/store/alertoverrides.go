@@ -3,12 +3,14 @@ package store
 import (
 	"errors"
 	"math"
+	"sort"
 )
 
 // AlertOverrides replaces individual global alert settings for one
 // key. Every field is a pointer: nil inherits the global
-// configuration (FORECAST_ALERT_PCT / ANOMALY_*), while a set value
-// wins for this key only — including 0, which disables that alert
+// configuration (ALERT_THRESHOLDS / FORECAST_ALERT_PCT / ANOMALY_*),
+// while a set value wins for this key only — including 0 (or an
+// empty budget_thresholds list), which disables that alert
 // for the key even when it is enabled globally. Conversely, a key
 // can enable an alert the operator disabled globally by setting a
 // non-zero value here (the remaining settings still inherit the
@@ -33,6 +35,14 @@ type AlertOverrides struct {
 	// anomaly baseline averages over. Valid range 1..90,
 	// mirroring ANOMALY_BASELINE_DAYS.
 	AnomalyBaselineDays *int `json:"anomaly_baseline_days,omitempty"`
+	// BudgetThresholds replaces the global ALERT_THRESHOLDS list
+	// for this key: the percents of the daily/monthly budget whose
+	// crossing fires a budget_threshold event. A pointer so an
+	// explicit empty list (disable budget-threshold alerts for the
+	// key) is distinct from unset (inherit the global list). Each
+	// percent must be in 1..100, mirroring ALERT_THRESHOLDS;
+	// duplicates are dropped and the list is sorted.
+	BudgetThresholds *[]int `json:"budget_thresholds,omitempty"`
 }
 
 // NormalizeAlertOverrides validates overrides and collapses an
@@ -62,8 +72,24 @@ func NormalizeAlertOverrides(o *AlertOverrides) (*AlertOverrides, error) {
 		(*o.AnomalyBaselineDays < 1 || *o.AnomalyBaselineDays > 90) {
 		return nil, errors.New("alert_overrides.anomaly_baseline_days must be an integer in 1..90")
 	}
+	if o.BudgetThresholds != nil {
+		seen := map[int]bool{}
+		thresholds := []int{}
+		for _, pct := range *o.BudgetThresholds {
+			if pct < 1 || pct > 100 {
+				return nil, errors.New("alert_overrides.budget_thresholds must be percents in 1..100 (empty list disables)")
+			}
+			if !seen[pct] {
+				seen[pct] = true
+				thresholds = append(thresholds, pct)
+			}
+		}
+		sort.Ints(thresholds)
+		o.BudgetThresholds = &thresholds
+	}
 	if o.ForecastAlertPct == nil && o.AnomalyMultiplier == nil &&
-		o.AnomalyMinUSD == nil && o.AnomalyBaselineDays == nil {
+		o.AnomalyMinUSD == nil && o.AnomalyBaselineDays == nil &&
+		o.BudgetThresholds == nil {
 		return nil, nil
 	}
 	return o, nil

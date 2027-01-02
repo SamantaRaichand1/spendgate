@@ -41,6 +41,7 @@ func TestPostgresStore(t *testing.T) {
 		PriceOverrides: map[string]pricing.ModelPrice{"gpt-4o-mini": {InputPer1M: 0.1, OutputPer1M: 0.4}},
 		AlertOverrides: &AlertOverrides{
 			ForecastAlertPct: intPtr(80), AnomalyMultiplier: floatPtr(0),
+			BudgetThresholds: &[]int{25, 90},
 		},
 		CreatedAt: time.Now()}
 	if err := st.CreateKey(ctx, key); err != nil {
@@ -83,7 +84,9 @@ func TestPostgresStore(t *testing.T) {
 		t.Fatalf("price overrides after bootstrap upsert = %v, want preserved", got.PriceOverrides)
 	}
 	if got.AlertOverrides == nil || got.AlertOverrides.ForecastAlertPct == nil ||
-		*got.AlertOverrides.ForecastAlertPct != 80 {
+		*got.AlertOverrides.ForecastAlertPct != 80 ||
+		got.AlertOverrides.BudgetThresholds == nil ||
+		!reflect.DeepEqual(*got.AlertOverrides.BudgetThresholds, []int{25, 90}) {
 		t.Fatalf("alert overrides after bootstrap upsert = %+v, want preserved", got.AlertOverrides)
 	}
 	// GetKey/UpdateKey round-trip: mutable fields change (including

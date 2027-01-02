@@ -13,6 +13,7 @@ import (
 // that only sets anomaly_multiplier still gets the global baseline
 // window and floor).
 type alertSettings struct {
+	budgetThresholds    []int
 	forecastAlertPct    int
 	anomalyMultiplier   float64
 	anomalyMinMicroUSD  int64
@@ -21,6 +22,7 @@ type alertSettings struct {
 
 func (s *Server) alertSettingsFor(key store.Key) alertSettings {
 	out := alertSettings{
+		budgetThresholds:    s.cfg.AlertThresholds,
 		forecastAlertPct:    s.cfg.ForecastAlertPct,
 		anomalyMultiplier:   s.cfg.AnomalyMultiplier,
 		anomalyMinMicroUSD:  s.cfg.AnomalyMinMicroUSD,
@@ -41,6 +43,11 @@ func (s *Server) alertSettingsFor(key store.Key) alertSettings {
 	}
 	if o.AnomalyBaselineDays != nil {
 		out.anomalyBaselineDays = *o.AnomalyBaselineDays
+	}
+	if o.BudgetThresholds != nil {
+		// An explicit empty list disables budget-threshold alerts
+		// for the key; a non-empty list replaces the global one.
+		out.budgetThresholds = *o.BudgetThresholds
 	}
 	return out
 }

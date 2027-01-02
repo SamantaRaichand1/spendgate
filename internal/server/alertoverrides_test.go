@@ -227,6 +227,8 @@ func TestAlertOverridesCreatePatchValidation(t *testing.T) {
 		`{"name":"x","alert_overrides":{"anomaly_min_usd":-1}}`,
 		`{"name":"x","alert_overrides":{"anomaly_baseline_days":0}}`,
 		`{"name":"x","alert_overrides":{"anomaly_baseline_days":91}}`,
+		`{"name":"x","alert_overrides":{"budget_thresholds":[0]}}`,
+		`{"name":"x","alert_overrides":{"budget_thresholds":[101]}}`,
 	} {
 		if status, body := create(payload); status != 400 ||
 			!strings.Contains(body, "alert_overrides") {
@@ -276,5 +278,46 @@ func TestAlertOverridesCreatePatchValidation(t *testing.T) {
 	if status, body := patchKeyReq(t, srv.URL, id,
 		`{"alert_overrides":null}`, "admin-token"); status != 200 {
 		t.Fatalf("patch clear null: %d %s", status, body)
+	}
+}
+
+// Global budget thresholds 50/80/100, monthly budget 2000 micro-USD,
+// each request 450. A key overriding thresholds to [20] fires on its
+// first request (450 >= 400) and not at the global 50; a key with an
+// explicit empty list never fires even crossing 50; a plain key
+// fires at the global 50 on its third request (1350 >= 1000).
+func TestBudgetThresholdPerKeyOverride(t *testing.T) {
+	hook, wait := collectEvents(t)
+	defer hook.Close()
+	srv := alertOverrideServer(t, config.Config{
+		AlertWebhookURL: hook.URL, AlertThresholds: []int{50, 80, 100},
+	}, store.NewMemory())
+
+	early, _ := createKey(t, srv.URL,
+		`{"name":"early","monthly_budget_usd":0.002,"alert_overrides":{"budget_thresholds":[20]}}`)
+	muted, _ := createKey(t, srv.URL,
+		`{"name":"muted","monthly_budget_usd":0.002,"alert_overrides":{"budget_thresholds":[]}}`)
+	plain, _ := createKey(t, srv.URL, `{"name":"plain","monthly_budget_usd":0.002}`)
+	for _, secret := range []string{early, muted, plain, early, muted, plain, early, muted, plain} {
+		if status, body := chat(t, srv.URL, secret, chatBody); status != 200 {
+			t.Fatalf("chat: %d %s", status, body)
+		}
+	}
+	events := wait(2)
+	if len(events) != 2 {
+		t.Fatalf("events = %+v, want exactly 2 budget_threshold events", events)
+	}
+	byKey := map[string]alerts.Event{}
+	for _, e := range events {
+		if e.Type != "budget_threshold" || e.Period != "monthly" {
+			t.Fatalf("event = %+v, want monthly budget_threshold", e)
+		}
+		byKey[e.KeyName] = e
+	}
+	if e := byKey["early"]; e.ThresholdPct != 20 || e.SpentMicroUSD != 450 {
+		t.Fatalf("early event = %+v, want threshold 20 after first request", e)
+	}
+	if e := byKey["plain"]; e.ThresholdPct != 50 || e.SpentMicroUSD != 1350 {
+		t.Fatalf("plain event = %+v, want global threshold 50", e)
 	}
 }
