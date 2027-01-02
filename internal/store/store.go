@@ -17,6 +17,10 @@ import (
 
 var ErrNotFound = errors.New("not found")
 
+// ErrRevoked is returned when an operation needs a live key (secret
+// rotation) but the key has been revoked.
+var ErrRevoked = errors.New("key revoked")
+
 // Key is a spendgate client API key. Only the SHA-256 hash of the secret
 // is stored; the plaintext is shown once at creation.
 type Key struct {
@@ -55,8 +59,24 @@ type Key struct {
 	// It can price models the global table does not know. Nil means
 	// global pricing only.
 	PriceOverrides map[string]pricing.ModelPrice `json:"price_overrides,omitempty"`
-	Revoked        bool                          `json:"revoked"`
-	CreatedAt      time.Time                     `json:"created_at"`
+	// PreviousHash is the hash of the secret replaced by the most
+	// recent rotation. It keeps authenticating until
+	// PreviousExpiresAt (the grace period) so clients can be
+	// updated without downtime; nil expiry means no grace and the
+	// previous secret is dead. Only one previous secret is kept:
+	// rotating again retires the older one immediately.
+	PreviousHash      string     `json:"-"`
+	PreviousPrefix    string     `json:"previous_prefix,omitempty"`
+	PreviousExpiresAt *time.Time `json:"previous_secret_expires_at,omitempty"`
+	Revoked           bool       `json:"revoked"`
+	CreatedAt         time.Time  `json:"created_at"`
+}
+
+// PreviousSecretValid reports whether hash is the previous secret
+// and its grace period has not yet ended at now.
+func (k Key) PreviousSecretValid(hash string, now time.Time) bool {
+	return k.PreviousHash != "" && hash == k.PreviousHash &&
+		k.PreviousExpiresAt != nil && k.PreviousExpiresAt.After(now)
 }
 
 // Expired reports whether the key has an expiry at or before now.
@@ -135,6 +155,12 @@ type Store interface {
 	// ErrNotFound if no such key.
 	UpdateKey(ctx context.Context, k Key) (Key, error)
 	RevokeKey(ctx context.Context, id string) error
+	// RotateKeySecret replaces the key's secret hash/prefix. When
+	// previousExpiresAt is non-nil the replaced secret keeps
+	// authenticating until then (grace period); when nil it stops
+	// immediately. Any earlier previous secret is retired either
+	// way. ErrNotFound if no such key, ErrRevoked if revoked.
+	RotateKeySecret(ctx context.Context, id, newHash, newPrefix string, previousExpiresAt *time.Time) (Key, error)
 	RecordUsage(ctx context.Context, u Usage) error
 	UsageForKey(ctx context.Context, keyID string, since time.Time) (Totals, error)
 	ListUsage(ctx context.Context, limit int) ([]Usage, error)
@@ -227,6 +253,9 @@ func (m *Memory) CreateKey(_ context.Context, k Key) error {
 	}
 	m.keys[k.ID] = k
 	m.byHsh[k.Hash] = k.ID
+	if k.PreviousHash != "" {
+		m.byHsh[k.PreviousHash] = k.ID
+	}
 	return nil
 }
 
@@ -235,6 +264,13 @@ func (m *Memory) UpsertKeyByHash(ctx context.Context, k Key) error {
 	if id, ok := m.byHsh[k.Hash]; ok {
 		existing := m.keys[id]
 		k.ID, k.CreatedAt, k.Revoked = existing.ID, existing.CreatedAt, existing.Revoked
+		k.PreviousHash, k.PreviousPrefix, k.PreviousExpiresAt =
+			existing.PreviousHash, existing.PreviousPrefix, existing.PreviousExpiresAt
+		if k.Hash != existing.Hash {
+			// Bootstrap secret is the rotated-out previous secret:
+			// update budgets etc. but never resurrect it as current.
+			k.Hash, k.Prefix = existing.Hash, existing.Prefix
+		}
 		if k.MaxConcurrent == 0 {
 			// Bootstrap upserts carry no cap; preserve admin-set.
 			k.MaxConcurrent = existing.MaxConcurrent
@@ -291,6 +327,8 @@ func (m *Memory) UpdateKey(_ context.Context, k Key) (Key, error) {
 		return Key{}, ErrNotFound
 	}
 	k.Hash, k.Prefix = existing.Hash, existing.Prefix
+	k.PreviousHash, k.PreviousPrefix, k.PreviousExpiresAt =
+		existing.PreviousHash, existing.PreviousPrefix, existing.PreviousExpiresAt
 	k.CreatedAt, k.Revoked = existing.CreatedAt, existing.Revoked
 	m.keys[k.ID] = k
 	return k, nil
@@ -317,6 +355,38 @@ func (m *Memory) RevokeKey(_ context.Context, id string) error {
 	k.Revoked = true
 	m.keys[id] = k
 	return nil
+}
+
+func (m *Memory) RotateKeySecret(_ context.Context, id, newHash, newPrefix string, previousExpiresAt *time.Time) (Key, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.keys[id]
+	if !ok {
+		return Key{}, ErrNotFound
+	}
+	if k.Revoked {
+		return Key{}, ErrRevoked
+	}
+	if other, dup := m.byHsh[newHash]; dup && other != id {
+		return Key{}, fmt.Errorf("key already exists")
+	}
+	// Retire the older previous secret immediately.
+	if k.PreviousHash != "" && k.PreviousHash != k.Hash {
+		delete(m.byHsh, k.PreviousHash)
+	}
+	if previousExpiresAt != nil {
+		k.PreviousHash, k.PreviousPrefix, k.PreviousExpiresAt = k.Hash, k.Prefix, previousExpiresAt
+	} else {
+		delete(m.byHsh, k.Hash)
+		k.PreviousHash, k.PreviousPrefix, k.PreviousExpiresAt = "", "", nil
+	}
+	k.Hash, k.Prefix = newHash, newPrefix
+	m.keys[id] = k
+	m.byHsh[newHash] = id
+	if k.PreviousHash != "" {
+		m.byHsh[k.PreviousHash] = id
+	}
+	return k, nil
 }
 
 func (m *Memory) RecordUsage(_ context.Context, u Usage) error {

@@ -30,6 +30,7 @@ func TestDashboardHasEditKeyForm(t *testing.T) {
 		`id="edit-form"`, `id="e-monthly"`, `id="e-expires"`,
 		`data-edit=`, `method: "PATCH"`, "startEdit",
 		"expires_at:", "price_overrides: prices",
+		"data-rotate=", "/rotate", "grace_seconds:",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("dashboard HTML missing %q", want)

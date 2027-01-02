@@ -73,7 +73,8 @@ curl -s localhost:8080/v1/messages -H "x-api-key: sg-..." \
 Open `http://localhost:8080/` for the dashboard (enter the admin
 token): month/today spend, per-key budget bars, key creation, editing
 (budgets/limits/allowlists/expiry in place, secret unchanged),
-revocation and recent requests. It works on mobile.
+revocation, secret rotation (with a grace-hours prompt) and recent
+requests. It works on mobile.
 
 ## How budget enforcement works
 
@@ -185,6 +186,12 @@ fields keep their values, `0` removes a budget/limit,
 `"price_overrides": {}` clear those settings, unknown fields are
 rejected, and the secret and revoked state cannot be changed, so
 raising a budget never means redistributing a key),
+`POST /admin/keys/{id}/rotate` (issue a new secret for the same key —
+budgets, limits and ledger carry over; `{"grace_seconds": N}` keeps the
+old secret working for N seconds, max 30 days, so clients can roll
+over without downtime, while omitting it retires the old secret
+immediately, e.g. after a leak; rotating again retires the older
+secret at once, and a revoked key cannot be rotated),
 `DELETE /admin/keys/{id}` (revoke), `GET /admin/usage?limit=100`,
 `GET /admin/summary`, `GET /admin/usage/export?format=csv|json&since=YYYY-MM-DD&until=YYYY-MM-DD&key_id=…&limit=10000`
 (chronological; date-only `until` includes that whole UTC day;
@@ -231,6 +238,6 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=d
 
 ## Roadmap
 
-Secret rotation with a grace period.
+Per-key spend anomaly alerts (spend velocity vs trailing average).
 
 MIT licensed. Built with AI assistance.

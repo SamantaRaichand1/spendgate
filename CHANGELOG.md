@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.16.0 — 2027-01-02
+
+Secret rotation with a grace period: `POST /admin/keys/{id}/rotate`
+issues a new secret for the same key — budgets, limits, allowlists
+and ledger carry over, so rotating a leaked or ageing secret no
+longer means recreating the key and losing its history.
+`{"grace_seconds": N}` (max 30 days) keeps the replaced secret
+authenticating until the grace period ends, so clients can be
+updated without downtime; omitting it (or 0) retires the old secret
+immediately. Only one previous secret is kept: rotating again
+retires the older one at once, and a revoked key cannot be rotated
+(409). The dashboard gains a Rotate button (grace-hours prompt, new
+secret shown once, "old secret works until …" in the key list).
+Store gains `RotateKeySecret` (memory + Postgres, idempotent
+`previous_*` columns, unique partial index); bootstrap
+`SPENDGATE_KEYS` re-upserts with a rotated-out secret update the
+key's settings without resurrecting the old secret.
+
 ## v0.15.0 — 2027-01-02
 
 Dashboard edit form: each non-revoked key gets an Edit button that
