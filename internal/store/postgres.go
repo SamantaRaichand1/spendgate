@@ -29,7 +29,10 @@ CREATE TABLE IF NOT EXISTS spendgate_keys (
   daily_token_budget BIGINT NOT NULL DEFAULT 0,
   monthly_token_budget BIGINT NOT NULL DEFAULT 0,
   revoked BOOLEAN NOT NULL DEFAULT FALSE,
-  created_at TIMESTAMPTZ NOT NULL
+  created_at TIMESTAMPTZ NOT NULL,
+  previous_hash TEXT,
+  previous_prefix TEXT NOT NULL DEFAULT '',
+  previous_expires_at TIMESTAMPTZ
 );
 CREATE TABLE IF NOT EXISTS spendgate_usage (
   id TEXT PRIMARY KEY,
@@ -80,6 +83,14 @@ ALTER TABLE spendgate_keys
   ADD COLUMN IF NOT EXISTS monthly_token_budget BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE spendgate_reservations
   ADD COLUMN IF NOT EXISTS tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE spendgate_keys
+  ADD COLUMN IF NOT EXISTS previous_hash TEXT;
+ALTER TABLE spendgate_keys
+  ADD COLUMN IF NOT EXISTS previous_prefix TEXT NOT NULL DEFAULT '';
+ALTER TABLE spendgate_keys
+  ADD COLUMN IF NOT EXISTS previous_expires_at TIMESTAMPTZ;
+CREATE UNIQUE INDEX IF NOT EXISTS spendgate_keys_previous_hash
+  ON spendgate_keys (previous_hash) WHERE previous_hash IS NOT NULL;
 `
 
 // Postgres is the durable Store. Migrations are idempotent DDL applied
@@ -117,19 +128,24 @@ func NewPostgres(ctx context.Context, url string) (*Postgres, error) {
 }
 
 const keyCols = `id, name, hash, prefix, monthly_budget_micro, daily_budget_micro,
-	rpm, max_output_tokens, allowed_models, allowed_ips, expires_at, price_overrides, max_concurrent, daily_token_budget, monthly_token_budget, revoked, created_at`
+	rpm, max_output_tokens, allowed_models, allowed_ips, expires_at, price_overrides, max_concurrent, daily_token_budget, monthly_token_budget, revoked, created_at, previous_hash, previous_prefix, previous_expires_at`
 
 func scanKey(row pgx.Row) (Key, error) {
 	var k Key
 	var overrides []byte
+	var previousHash *string
 	err := row.Scan(&k.ID, &k.Name, &k.Hash, &k.Prefix, &k.MonthlyBudgetMicro,
 		&k.DailyBudgetMicro, &k.RPM, &k.MaxOutputTokens, &k.AllowedModels, &k.AllowedIPs,
-		&k.ExpiresAt, &overrides, &k.MaxConcurrent, &k.DailyTokenBudget, &k.MonthlyTokenBudget, &k.Revoked, &k.CreatedAt)
+		&k.ExpiresAt, &overrides, &k.MaxConcurrent, &k.DailyTokenBudget, &k.MonthlyTokenBudget, &k.Revoked, &k.CreatedAt,
+		&previousHash, &k.PreviousPrefix, &k.PreviousExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Key{}, ErrNotFound
 	}
 	if err != nil {
 		return k, err
+	}
+	if previousHash != nil {
+		k.PreviousHash = *previousHash
 	}
 	if len(overrides) > 0 {
 		if err := json.Unmarshal(overrides, &k.PriceOverrides); err != nil {
@@ -154,11 +170,20 @@ func (p *Postgres) CreateKey(ctx context.Context, k Key) error {
 		return err
 	}
 	_, err = p.pool.Exec(ctx, `INSERT INTO spendgate_keys (`+keyCols+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
 		k.ID, k.Name, k.Hash, k.Prefix, k.MonthlyBudgetMicro, k.DailyBudgetMicro,
 		k.RPM, k.MaxOutputTokens, nonNil(k.AllowedModels), nonNil(k.AllowedIPs),
-		k.ExpiresAt, overrides, k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget, k.Revoked, k.CreatedAt)
+		k.ExpiresAt, overrides, k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget, k.Revoked, k.CreatedAt,
+		nullable(k.PreviousHash), k.PreviousPrefix, k.PreviousExpiresAt)
 	return err
+}
+
+// nullable maps "" to SQL NULL (previous_hash is unique when set).
+func nullable(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 func (p *Postgres) UpsertKeyByHash(ctx context.Context, k Key) error {
@@ -166,8 +191,28 @@ func (p *Postgres) UpsertKeyByHash(ctx context.Context, k Key) error {
 	if err != nil {
 		return err
 	}
+	// Bootstrap secret rotated out into previous_hash: update the
+	// same key's settings but never resurrect it as current.
+	tag, err := p.pool.Exec(ctx, `UPDATE spendgate_keys SET name=$2,
+		  monthly_budget_micro=$3, daily_budget_micro=$4, rpm=$5,
+		  max_output_tokens=$6, allowed_models=$7, allowed_ips=$8,
+		  expires_at=COALESCE($9, expires_at),
+		  price_overrides=COALESCE($10, price_overrides),
+		  max_concurrent=CASE WHEN $11=0 THEN max_concurrent ELSE $11 END,
+		  daily_token_budget=CASE WHEN $12=0 THEN daily_token_budget ELSE $12 END,
+		  monthly_token_budget=CASE WHEN $13=0 THEN monthly_token_budget ELSE $13 END
+		WHERE previous_hash=$1`,
+		k.Hash, k.Name, k.MonthlyBudgetMicro, k.DailyBudgetMicro, k.RPM,
+		k.MaxOutputTokens, nonNil(k.AllowedModels), nonNil(k.AllowedIPs),
+		k.ExpiresAt, overrides, k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() > 0 {
+		return nil
+	}
 	_, err = p.pool.Exec(ctx, `INSERT INTO spendgate_keys (`+keyCols+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
 		ON CONFLICT (hash) DO UPDATE SET name=EXCLUDED.name, prefix=EXCLUDED.prefix,
 		  monthly_budget_micro=EXCLUDED.monthly_budget_micro,
 		  daily_budget_micro=EXCLUDED.daily_budget_micro, rpm=EXCLUDED.rpm,
@@ -181,7 +226,8 @@ func (p *Postgres) UpsertKeyByHash(ctx context.Context, k Key) error {
 		  monthly_token_budget=CASE WHEN EXCLUDED.monthly_token_budget=0 THEN spendgate_keys.monthly_token_budget ELSE EXCLUDED.monthly_token_budget END`,
 		k.ID, k.Name, k.Hash, k.Prefix, k.MonthlyBudgetMicro, k.DailyBudgetMicro,
 		k.RPM, k.MaxOutputTokens, nonNil(k.AllowedModels), nonNil(k.AllowedIPs),
-		k.ExpiresAt, overrides, k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget, k.Revoked, k.CreatedAt)
+		k.ExpiresAt, overrides, k.MaxConcurrent, k.DailyTokenBudget, k.MonthlyTokenBudget, k.Revoked, k.CreatedAt,
+		nullable(k.PreviousHash), k.PreviousPrefix, k.PreviousExpiresAt)
 	return err
 }
 
@@ -194,7 +240,7 @@ func nonNil(s []string) []string {
 
 func (p *Postgres) GetKeyByHash(ctx context.Context, hash string) (Key, error) {
 	return scanKey(p.pool.QueryRow(ctx,
-		`SELECT `+keyCols+` FROM spendgate_keys WHERE hash=$1`, hash))
+		`SELECT `+keyCols+` FROM spendgate_keys WHERE hash=$1 OR previous_hash=$1 ORDER BY hash=$1 DESC LIMIT 1`, hash))
 }
 
 func (p *Postgres) GetKey(ctx context.Context, id string) (Key, error) {
@@ -251,6 +297,25 @@ func (p *Postgres) RevokeKey(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (p *Postgres) RotateKeySecret(ctx context.Context, id, newHash, newPrefix string, previousExpiresAt *time.Time) (Key, error) {
+	k, err := scanKey(p.pool.QueryRow(ctx, `UPDATE spendgate_keys SET
+		previous_hash=CASE WHEN $4::timestamptz IS NULL THEN NULL ELSE hash END,
+		previous_prefix=CASE WHEN $4::timestamptz IS NULL THEN '' ELSE prefix END,
+		previous_expires_at=$4, hash=$2, prefix=$3
+		WHERE id=$1 AND NOT revoked RETURNING `+keyCols,
+		id, newHash, newPrefix, previousExpiresAt))
+	if errors.Is(err, ErrNotFound) {
+		// Distinguish missing from revoked.
+		var revoked bool
+		qerr := p.pool.QueryRow(ctx,
+			`SELECT revoked FROM spendgate_keys WHERE id=$1`, id).Scan(&revoked)
+		if qerr == nil && revoked {
+			return Key{}, ErrRevoked
+		}
+	}
+	return k, err
 }
 
 func (p *Postgres) RecordUsage(ctx context.Context, u Usage) error {

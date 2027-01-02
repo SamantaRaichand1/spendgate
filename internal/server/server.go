@@ -92,6 +92,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/keys", s.admin(s.listKeys))
 	mux.HandleFunc("PATCH /admin/keys/{id}", s.admin(s.patchKey))
 	mux.HandleFunc("DELETE /admin/keys/{id}", s.admin(s.revokeKey))
+	mux.HandleFunc("POST /admin/keys/{id}/rotate", s.admin(s.rotateKey))
 	mux.HandleFunc("GET /admin/usage", s.admin(s.listUsage))
 	mux.HandleFunc("GET /admin/usage/export", s.admin(s.exportUsage))
 	mux.HandleFunc("GET /admin/summary", s.admin(s.summary))
@@ -168,7 +169,8 @@ func (s *Server) authenticateAs(w http.ResponseWriter, r *http.Request, anthropi
 			"missing API key (Bearer token or x-api-key header)")
 		return store.Key{}, false
 	}
-	key, err := s.store.GetKeyByHash(r.Context(), store.HashSecret(secret))
+	hash := store.HashSecret(secret)
+	key, err := s.store.GetKeyByHash(r.Context(), hash)
 	if errors.Is(err, store.ErrNotFound) {
 		writeProxyError(w, anthropic, http.StatusUnauthorized, "invalid_api_key", "invalid API key")
 		return store.Key{}, false
@@ -176,6 +178,11 @@ func (s *Server) authenticateAs(w http.ResponseWriter, r *http.Request, anthropi
 	if err != nil {
 		s.log.Error("auth lookup", "err", err)
 		writeProxyError(w, anthropic, http.StatusInternalServerError, "internal", "internal error")
+		return store.Key{}, false
+	}
+	if hash != key.Hash && !key.PreviousSecretValid(hash, s.now()) {
+		// Matched the rotated-out secret after its grace period.
+		writeProxyError(w, anthropic, http.StatusUnauthorized, "invalid_api_key", "invalid API key")
 		return store.Key{}, false
 	}
 	if key.Revoked {

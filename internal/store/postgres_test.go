@@ -269,4 +269,52 @@ func TestPostgresStore(t *testing.T) {
 	if ok, _, err := st.TryRateLimit(ctx, got.ID, 0, rateNow); err != nil || !ok {
 		t.Fatalf("unlimited rpm: ok=%v err=%v", ok, err)
 	}
+
+	// Secret rotation with grace: previous hash resolves to the same
+	// key, bootstrap upsert with the old secret does not resurrect it,
+	// and a zero-grace rotation retires the previous secret.
+	// (got was revoked above, so rotation uses a fresh key.)
+	rotSecret, _ := NewSecret()
+	current := Key{ID: NewID("key_"), Name: "pg-rotate", Hash: HashSecret(rotSecret),
+		Prefix: rotSecret[:10], MonthlyBudgetMicro: 10_000_000, CreatedAt: time.Now()}
+	if err := st.CreateKey(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+	rotatedSecret, _ := NewSecret()
+	graceEnd := time.Now().Add(time.Hour).Truncate(time.Second)
+	rotated, err := st.RotateKeySecret(ctx, current.ID, HashSecret(rotatedSecret),
+		rotatedSecret[:10], &graceEnd)
+	if err != nil || rotated.Hash != HashSecret(rotatedSecret) ||
+		rotated.PreviousHash != current.Hash ||
+		rotated.PreviousExpiresAt == nil || !rotated.PreviousExpiresAt.Equal(graceEnd) {
+		t.Fatalf("rotate: %+v %v", rotated, err)
+	}
+	if byPrev, err := st.GetKeyByHash(ctx, current.Hash); err != nil || byPrev.ID != current.ID {
+		t.Fatalf("previous hash lookup: %+v %v", byPrev, err)
+	}
+	boot := current
+	boot.ID = NewID("key_")
+	boot.MonthlyBudgetMicro = 33_000_000
+	boot.ExpiresAt, boot.PriceOverrides = nil, nil
+	if err := st.UpsertKeyByHash(ctx, boot); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := st.GetKey(ctx, current.ID); err != nil ||
+		after.Hash != HashSecret(rotatedSecret) || after.MonthlyBudgetMicro != 33_000_000 {
+		t.Fatalf("bootstrap upsert resurrected old secret: %+v %v", after, err)
+	}
+	finalSecret, _ := NewSecret()
+	if _, err := st.RotateKeySecret(ctx, current.ID, HashSecret(finalSecret),
+		finalSecret[:10], nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetKeyByHash(ctx, HashSecret(rotatedSecret)); err == nil {
+		t.Fatal("previous secret still resolves after zero-grace rotation")
+	}
+	if err := st.RevokeKey(ctx, current.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RotateKeySecret(ctx, current.ID, "x", "x", nil); err != ErrRevoked {
+		t.Fatalf("rotate revoked: err=%v, want ErrRevoked", err)
+	}
 }

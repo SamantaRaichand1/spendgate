@@ -17,8 +17,11 @@ dashboard / admin API ───────▶│  auth        │
 
 1. **Auth** — the client secret is SHA-256 hashed and looked up;
    unknown/revoked keys get 401, as do keys past their optional
-   `expires_at` (`401 key_expired`). Plaintext secrets are never
-   stored.
+   `expires_at` (`401 key_expired`). After a rotation
+   (`POST /admin/keys/{id}/rotate`) the previous secret's hash also
+   resolves, but only until its grace deadline
+   (`previous_expires_at`); only one previous secret is kept.
+   Plaintext secrets are never stored.
 2. **IP allowlist** — when the key sets `allowed_ips` (normalised CIDR
    prefixes; bare IPs become /32 or /128), the client address must fall
    inside one, else `403 ip_not_allowed` before rate limiting. The

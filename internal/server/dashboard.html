@@ -130,12 +130,23 @@ async function load() {
   $("keys").innerHTML = s.keys.map(k => {
     const budget = k.monthly_budget_micro_usd / 1e6;
     const pct = budget > 0 ? Math.min(100, 100 * k.monthly_spent_usd / budget) : 0;
-    return `<tr><td><strong>${esc(k.name)}</strong><br><span class="muted mono">${esc(k.prefix)}…${k.revoked ? " · revoked" : ""}${k.max_output_tokens > 0 ? " · ≤" + k.max_output_tokens + " out tok" : ""}${k.max_concurrent > 0 ? " · ≤" + k.max_concurrent + " concurrent" : ""}${k.daily_token_budget > 0 ? " · " + k.daily_tokens + "/" + k.daily_token_budget + " tok today" : ""}${k.monthly_token_budget > 0 ? " · " + k.monthly_tokens + "/" + k.monthly_token_budget + " tok this month" : ""}${k.allowed_ips && k.allowed_ips.length ? " · IPs " + esc(k.allowed_ips.join(", ")) : ""}${k.price_overrides ? " · " + Object.keys(k.price_overrides).length + " price override(s)" : ""}${k.expires_at ? (new Date(k.expires_at) <= new Date() ? " · expired " : " · expires ") + esc(new Date(k.expires_at).toLocaleString()) : ""}</span></td>
+    return `<tr><td><strong>${esc(k.name)}</strong><br><span class="muted mono">${esc(k.prefix)}…${k.revoked ? " · revoked" : ""}${k.max_output_tokens > 0 ? " · ≤" + k.max_output_tokens + " out tok" : ""}${k.max_concurrent > 0 ? " · ≤" + k.max_concurrent + " concurrent" : ""}${k.daily_token_budget > 0 ? " · " + k.daily_tokens + "/" + k.daily_token_budget + " tok today" : ""}${k.monthly_token_budget > 0 ? " · " + k.monthly_tokens + "/" + k.monthly_token_budget + " tok this month" : ""}${k.allowed_ips && k.allowed_ips.length ? " · IPs " + esc(k.allowed_ips.join(", ")) : ""}${k.price_overrides ? " · " + Object.keys(k.price_overrides).length + " price override(s)" : ""}${k.expires_at ? (new Date(k.expires_at) <= new Date() ? " · expired " : " · expires ") + esc(new Date(k.expires_at).toLocaleString()) : ""}${k.previous_secret_expires_at && new Date(k.previous_secret_expires_at) > new Date() ? " · old secret works until " + esc(new Date(k.previous_secret_expires_at).toLocaleString()) : ""}</span></td>
       <td>${usd(k.monthly_spent_usd)}${budget > 0 ? " / " + usd(budget) : ""}${budget > 0 ? `<div class="bar ${pct >= 100 ? "over" : ""}"><i style="width:${pct}%"></i></div>` : ""}</td>
       <td>${usd(k.daily_spent_usd)}</td><td>${k.requests_this_month}</td>
-      <td>${k.revoked ? "" : `<button class="ghost" data-edit="${esc(k.id)}">Edit</button> <button class="ghost" data-revoke="${esc(k.id)}">Revoke</button>`}</td></tr>`;
+      <td>${k.revoked ? "" : `<button class="ghost" data-edit="${esc(k.id)}">Edit</button> <button class="ghost" data-rotate="${esc(k.id)}">Rotate</button> <button class="ghost" data-revoke="${esc(k.id)}">Revoke</button>`}</td></tr>`;
   }).join("");
   document.querySelectorAll("[data-edit]").forEach(b => b.onclick = () => startEdit(b.dataset.edit));
+  document.querySelectorAll("[data-rotate]").forEach(b => b.onclick = async () => {
+    const hours = prompt("Rotate secret. How many hours should the old secret keep working? (0 = stop immediately)", "24");
+    if (hours === null) return;
+    const grace = Math.round(Number(hours) * 3600);
+    if (!Number.isFinite(grace) || grace < 0) { $("secret").textContent = "Grace hours must be a non-negative number"; return; }
+    try {
+      const r = await api("/admin/keys/" + b.dataset.rotate + "/rotate", { method: "POST", body: JSON.stringify({ grace_seconds: grace }) });
+      $("secret").textContent = "New secret (shown once): " + r.secret + (r.previous_secret_expires_at ? " — old secret works until " + new Date(r.previous_secret_expires_at).toLocaleString() : " — old secret stopped");
+      load();
+    } catch (err) { $("secret").textContent = err.message; }
+  });
   document.querySelectorAll("[data-revoke]").forEach(b => b.onclick = async () => {
     if (confirm("Revoke this key? Clients using it will stop working.")) { await api("/admin/keys/" + b.dataset.revoke, { method: "DELETE" }); load(); }
   });
