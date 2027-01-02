@@ -196,7 +196,8 @@ over without downtime, while omitting it retires the old secret
 immediately, e.g. after a leak; rotating again retires the older
 secret at once, and a revoked key cannot be rotated),
 `DELETE /admin/keys/{id}` (revoke), `GET /admin/usage?limit=100`,
-`GET /admin/summary`, `GET /admin/usage/export?format=csv|json&since=YYYY-MM-DD&until=YYYY-MM-DD&key_id=…&limit=10000`
+`GET /admin/keys/{id}/forecast` (projected month-end spend — see
+Budget forecast), `GET /admin/summary`, `GET /admin/usage/export?format=csv|json&since=YYYY-MM-DD&until=YYYY-MM-DD&key_id=…&limit=10000`
 (chronological; date-only `until` includes that whole UTC day;
 `X-Spendgate-Truncated: true` when more rows match than `limit`,
 max 100000; CSV cells are formula-injection-safe and carry both
@@ -242,6 +243,26 @@ lost response can deliver twice. Verify `X-Spendgate-Signature` when
 `ALERT_WEBHOOK_SECRET` is set. Alert state is derived from the ledger,
 so restarts do not re-fire thresholds already crossed.
 
+## Budget forecast
+
+`GET /admin/keys/{id}/forecast` projects a key's month-end spend
+from its settled ledger spend, and the same forecast rides along in
+every key view (`GET /admin/keys`, `GET /admin/summary`, and the
+dashboard's "Projected month-end" column). Two velocities are
+reported: month-to-date (spent ÷ elapsed days) and trailing-7-day
+(recent spend ÷ 7, or ÷ the key's age for younger keys). The
+headline `projected_month_end_micro_usd` uses the trailing velocity
+when the key has spent anything in the last 7 days — recent
+behaviour is what will recur — and `basis` says which was used.
+With a monthly budget set you also get `projected_pct_of_budget`,
+`will_exceed_budget`, and `budget_exhaustion_at` (when spend
+reaches the budget at the headline velocity, omitted if that falls
+after month-end). Denominators are floored at one day so a burst in
+the first hours of a month cannot produce an absurd rate, and
+`confidence` is `low` under a day into the month, `medium` under a
+week, else `high`. In-flight reservations are not counted, so a
+forecast taken mid-burst understates by the holds then live.
+
 ## Security notes
 
 Client secrets are stored only as SHA-256 hashes and shown once.
@@ -259,6 +280,7 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=d
 
 ## Roadmap
 
-- Per-key budget forecast (projected month-end spend at current velocity).
+- Forecast alert webhook: one event when a key's projected month-end
+  spend first crosses its monthly budget.
 
 MIT licensed. Built with AI assistance.

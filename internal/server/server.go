@@ -93,6 +93,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /admin/keys/{id}", s.admin(s.patchKey))
 	mux.HandleFunc("DELETE /admin/keys/{id}", s.admin(s.revokeKey))
 	mux.HandleFunc("POST /admin/keys/{id}/rotate", s.admin(s.rotateKey))
+	mux.HandleFunc("GET /admin/keys/{id}/forecast", s.admin(s.keyForecast))
 	mux.HandleFunc("GET /admin/usage", s.admin(s.listUsage))
 	mux.HandleFunc("GET /admin/usage/export", s.admin(s.exportUsage))
 	mux.HandleFunc("GET /admin/summary", s.admin(s.summary))
@@ -858,6 +859,9 @@ type keyView struct {
 	RequestsMonth   int64   `json:"requests_this_month"`
 	MonthlyTokens   int64   `json:"monthly_tokens"`
 	DailyTokens     int64   `json:"daily_tokens"`
+	// Forecast projects month-end spend at current velocity; see
+	// forecast.go. Present for every key, revoked included.
+	Forecast Forecast `json:"forecast"`
 }
 
 func (s *Server) keyViews(ctx context.Context) ([]keyView, error) {
@@ -876,12 +880,17 @@ func (s *Server) keyViews(ctx context.Context) ([]keyView, error) {
 		if err != nil {
 			return nil, err
 		}
+		forecast, err := s.forecastFor(ctx, k, month.CostMicro)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, keyView{Key: k,
 			MonthlySpentUSD: pricing.MicroToUSD(month.CostMicro),
 			DailySpentUSD:   pricing.MicroToUSD(day.CostMicro),
 			RequestsMonth:   month.Requests,
 			MonthlyTokens:   month.PromptTokens + month.CompletionTokens,
-			DailyTokens:     day.PromptTokens + day.CompletionTokens})
+			DailyTokens:     day.PromptTokens + day.CompletionTokens,
+			Forecast:        forecast})
 	}
 	return out, nil
 }
