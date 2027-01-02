@@ -91,3 +91,31 @@ func TestDeliverSignedWithRetry(t *testing.T) {
 		t.Fatalf("attempts = %d, want 2 (one failure + retry)", attempts.Load())
 	}
 }
+
+func TestAnomalyCrossed(t *testing.T) {
+	// Baseline $0.10/day, multiplier 3, floor $1: threshold is $1.
+	cases := []struct {
+		baseline   int64
+		multiplier float64
+		min        int64
+		before     int64
+		after      int64
+		want       bool
+	}{
+		{100_000, 3, 1_000_000, 900_000, 1_000_000, true},    // crosses floor
+		{100_000, 3, 1_000_000, 0, 999_999, false},           // below floor
+		{100_000, 3, 1_000_000, 1_000_000, 2_000_000, false}, // no re-fire
+		{500_000, 3, 1_000_000, 1_400_000, 1_500_000, true},  // 3x baseline > floor
+		{500_000, 3, 1_000_000, 0, 1_499_999, false},
+		{0, 3, 0, 0, 10_000_000, false},       // no baseline history
+		{100_000, 0, 0, 0, 10_000_000, false}, // disabled
+		{100_000, 1, 0, 0, 10_000_000, false}, // multiplier must exceed 1
+		{333, 2.5, 0, 832, 833, true},         // ceil(2.5*333) = 833
+	}
+	for _, c := range cases {
+		if got := AnomalyCrossed(c.baseline, c.multiplier, c.min, c.before, c.after); got != c.want {
+			t.Errorf("AnomalyCrossed(%d,%v,%d,%d,%d) = %v, want %v",
+				c.baseline, c.multiplier, c.min, c.before, c.after, got, c.want)
+		}
+	}
+}

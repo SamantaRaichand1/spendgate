@@ -684,6 +684,7 @@ func (s *Server) record(r *http.Request, key store.Key, model string, u usage,
 	}
 	if s.alerter != nil && costMicro > 0 {
 		s.checkBudgetAlerts(ctx, key, costMicro)
+		s.checkAnomalyAlert(ctx, key, costMicro)
 	}
 }
 
@@ -717,6 +718,46 @@ func (s *Server) checkBudgetAlerts(ctx context.Context, key store.Key, costMicro
 			})
 		}
 	}
+}
+
+// checkAnomalyAlert enqueues one spend_anomaly event when this
+// request pushed today's spend across the anomaly threshold:
+// AnomalyMultiplier times the average daily spend over the previous
+// AnomalyBaselineDays UTC days, floored at AnomalyMinMicroUSD. Keys
+// with no spend in the baseline window never fire (a brand-new key's
+// first day is covered by budget thresholds, not velocity). Caller
+// holds alertMu, so the crossing fires exactly once per day.
+func (s *Server) checkAnomalyAlert(ctx context.Context, key store.Key, costMicro int64) {
+	if s.cfg.AnomalyMultiplier <= 1 || s.cfg.AnomalyBaselineDays < 1 {
+		return
+	}
+	now := s.now()
+	today := dayStart(now)
+	windowStart := today.AddDate(0, 0, -s.cfg.AnomalyBaselineDays)
+	window, err := s.store.UsageForKey(ctx, key.ID, windowStart)
+	if err != nil {
+		s.log.Error("anomaly alert totals", "err", err, "key", key.Name)
+		return
+	}
+	todayTotals, err := s.store.UsageForKey(ctx, key.ID, today)
+	if err != nil {
+		s.log.Error("anomaly alert totals", "err", err, "key", key.Name)
+		return
+	}
+	after := todayTotals.CostMicro
+	baselineDaily := (window.CostMicro - after) / int64(s.cfg.AnomalyBaselineDays)
+	if !alerts.AnomalyCrossed(baselineDaily, s.cfg.AnomalyMultiplier,
+		s.cfg.AnomalyMinMicroUSD, after-costMicro, after) {
+		return
+	}
+	s.alerter.Enqueue(alerts.Event{
+		ID: store.NewID("evt_"), Type: "spend_anomaly",
+		KeyID: key.ID, KeyName: key.Name, Period: "daily",
+		SpentMicroUSD: after, PeriodStart: today, CreatedAt: now,
+		Multiplier:            s.cfg.AnomalyMultiplier,
+		BaselineDailyMicroUSD: baselineDaily,
+		BaselineDays:          s.cfg.AnomalyBaselineDays,
+	})
 }
 
 // --- admin ---

@@ -1,4 +1,5 @@
-// Package alerts delivers budget-threshold webhook notifications.
+// Package alerts delivers budget-threshold and spend-anomaly webhook
+// notifications.
 //
 // Delivery is asynchronous and bounded: events go through a fixed-size
 // queue drained by one worker, so a slow or dead webhook endpoint can
@@ -18,22 +19,30 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"time"
 )
 
-// Event is one budget-threshold crossing for one key and period.
+// Event is one alert for one key: a budget-threshold crossing
+// (Type "budget_threshold", ThresholdPct/BudgetMicroUSD set) or a
+// spend anomaly (Type "spend_anomaly", Multiplier/BaselineDailyMicroUSD/
+// BaselineDays set, Period "daily").
 type Event struct {
 	ID             string    `json:"id"`
-	Type           string    `json:"type"` // always "budget_threshold"
+	Type           string    `json:"type"`
 	KeyID          string    `json:"key_id"`
 	KeyName        string    `json:"key_name"`
 	Period         string    `json:"period"` // "monthly" or "daily"
-	ThresholdPct   int       `json:"threshold_pct"`
-	BudgetMicroUSD int64     `json:"budget_micro_usd"`
+	ThresholdPct   int       `json:"threshold_pct,omitempty"`
+	BudgetMicroUSD int64     `json:"budget_micro_usd,omitempty"`
 	SpentMicroUSD  int64     `json:"spent_micro_usd"`
 	PeriodStart    time.Time `json:"period_start"`
 	CreatedAt      time.Time `json:"created_at"`
+	// Spend-anomaly fields (omitted on budget_threshold events).
+	Multiplier            float64 `json:"multiplier,omitempty"`
+	BaselineDailyMicroUSD int64   `json:"baseline_daily_micro_usd,omitempty"`
+	BaselineDays          int     `json:"baseline_days,omitempty"`
 }
 
 // Crossed returns the thresholds (percent of budget) that spending moved
@@ -53,6 +62,31 @@ func Crossed(budgetMicro, beforeMicro, afterMicro int64, thresholds []int) []int
 		}
 	}
 	return out
+}
+
+// AnomalyThreshold is the daily-spend level (micro-USD) at which a
+// spend anomaly fires: multiplier times the trailing baseline daily
+// average, floored at minMicro so trivially small baselines do not
+// alert on pennies. It returns 0 when anomaly detection cannot fire
+// (no baseline history, or a multiplier that is not above 1).
+func AnomalyThreshold(baselineDailyMicro int64, multiplier float64, minMicro int64) int64 {
+	if baselineDailyMicro <= 0 || multiplier <= 1 {
+		return 0
+	}
+	threshold := int64(math.Ceil(multiplier * float64(baselineDailyMicro)))
+	if threshold < minMicro {
+		threshold = minMicro
+	}
+	return threshold
+}
+
+// AnomalyCrossed reports whether today's spend moved across the
+// anomaly threshold with this request, mirroring Crossed: it fires
+// exactly once per day, because the baseline (previous days only) is
+// fixed within the day and today's spend only grows.
+func AnomalyCrossed(baselineDailyMicro int64, multiplier float64, minMicro, beforeMicro, afterMicro int64) bool {
+	threshold := AnomalyThreshold(baselineDailyMicro, multiplier, minMicro)
+	return threshold > 0 && beforeMicro < threshold && afterMicro >= threshold
 }
 
 // Dispatcher POSTs events as JSON to one webhook URL.
@@ -85,7 +119,7 @@ func (d *Dispatcher) Enqueue(e Event) {
 	case d.queue <- e:
 	default:
 		d.log.Warn("alert webhook queue full, dropping event",
-			"event_id", e.ID, "key", e.KeyName, "threshold_pct", e.ThresholdPct)
+			"event_id", e.ID, "key", e.KeyName, "type", e.Type)
 	}
 }
 

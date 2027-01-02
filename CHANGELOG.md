@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.17.0 — 2027-01-02
+
+Per-key spend anomaly alerts (roadmap done): the alert webhook now
+also receives one `spend_anomaly` event when a key's spend today
+(UTC) crosses `ANOMALY_ALERT_MULTIPLIER` (default 3) times its
+average daily spend over the previous `ANOMALY_BASELINE_DAYS` days
+(default 7), provided today has reached `ANOMALY_MIN_USD` (default
+$1). The baseline counts previous days only, so it is fixed within
+the day and the event fires exactly once per day per key, derived
+from the ledger like budget thresholds — restarts do not re-fire it.
+Keys with no spend in the baseline window never fire; set
+`ANOMALY_ALERT_MULTIPLIER=0` to disable. Events carry `multiplier`,
+`baseline_daily_micro_usd` and `baseline_days`; budget-threshold
+events are unchanged apart from omitting the new fields.
+
 ## v0.16.0 — 2027-01-02
 
 Secret rotation with a grace period: `POST /admin/keys/{id}/rotate`
