@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.21.0 — 2027-01-02
+
+Per-key budget-alert thresholds (roadmap done): `alert_overrides`
+gains `budget_thresholds`, replacing the global `ALERT_THRESHOLDS`
+list for that key (percents in 1..100, sorted and deduplicated on
+save; invalid values rejected with 400). An explicit empty list
+`[]` disables budget-threshold alerts for the key while other keys
+keep the global thresholds; omitting the field inherits them.
+Stored inside the existing JSONB `alert_overrides` column (no
+schema change); `PATCH` replace/clear and bootstrap-preserve
+semantics match the other override fields.
+
 ## v0.20.0 — 2027-01-02
 
 Per-key alert overrides (roadmap done): forecast/anomaly alert

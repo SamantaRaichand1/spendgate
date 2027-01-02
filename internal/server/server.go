@@ -711,7 +711,7 @@ func (s *Server) checkBudgetAlerts(ctx context.Context, key store.Key, costMicro
 			continue
 		}
 		after := totals.CostMicro
-		for _, pct := range alerts.Crossed(period.budget, after-costMicro, after, s.cfg.AlertThresholds) {
+		for _, pct := range alerts.Crossed(period.budget, after-costMicro, after, s.alertSettingsFor(key).budgetThresholds) {
 			s.alerter.Enqueue(alerts.Event{
 				ID: store.NewID("evt_"), Type: "budget_threshold",
 				KeyID: key.ID, KeyName: key.Name, Period: period.name,
