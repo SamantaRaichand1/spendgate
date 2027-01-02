@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.18.0 — 2027-01-02
+
+Per-key budget forecast (roadmap done): `GET /admin/keys/{id}/forecast`
+projects month-end spend from settled ledger spend, and the same
+forecast is embedded in every key view (`GET /admin/keys`,
+`GET /admin/summary`, dashboard "Projected month-end" column with an
+over-budget warning and budget-exhaustion date). Two velocities are
+reported — month-to-date and trailing-7-day (denominator is the
+key's age for younger keys) — and the headline projection uses the
+trailing velocity when the key has spent in the last 7 days, with
+`basis` naming the choice. Budgeted keys also get
+`projected_pct_of_budget`, `will_exceed_budget`, `already_exhausted`
+and `budget_exhaustion_at` (omitted when exhaustion falls after
+month-end). Velocity denominators are floored at one day so an
+early-month burst cannot produce an absurd rate, and `confidence`
+(low/medium/high) flags early-month projections. In-flight
+reservations are not counted.
+
 ## v0.17.0 — 2027-01-02
 
 Per-key spend anomaly alerts (roadmap done): the alert webhook now

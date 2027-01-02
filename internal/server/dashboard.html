@@ -51,7 +51,7 @@
     </div>
 
     <h2>API keys</h2>
-    <table><thead><tr><th>Key</th><th>Month</th><th>Today</th><th>Requests</th><th></th></tr></thead>
+    <table><thead><tr><th>Key</th><th>Month</th><th>Projected month-end</th><th>Today</th><th>Requests</th><th></th></tr></thead>
     <tbody id="keys"></tbody></table>
     <p id="keys-empty" class="muted" hidden>No keys yet — create one below.</p>
 
@@ -132,6 +132,7 @@ async function load() {
     const pct = budget > 0 ? Math.min(100, 100 * k.monthly_spent_usd / budget) : 0;
     return `<tr><td><strong>${esc(k.name)}</strong><br><span class="muted mono">${esc(k.prefix)}…${k.revoked ? " · revoked" : ""}${k.max_output_tokens > 0 ? " · ≤" + k.max_output_tokens + " out tok" : ""}${k.max_concurrent > 0 ? " · ≤" + k.max_concurrent + " concurrent" : ""}${k.daily_token_budget > 0 ? " · " + k.daily_tokens + "/" + k.daily_token_budget + " tok today" : ""}${k.monthly_token_budget > 0 ? " · " + k.monthly_tokens + "/" + k.monthly_token_budget + " tok this month" : ""}${k.allowed_ips && k.allowed_ips.length ? " · IPs " + esc(k.allowed_ips.join(", ")) : ""}${k.price_overrides ? " · " + Object.keys(k.price_overrides).length + " price override(s)" : ""}${k.expires_at ? (new Date(k.expires_at) <= new Date() ? " · expired " : " · expires ") + esc(new Date(k.expires_at).toLocaleString()) : ""}${k.previous_secret_expires_at && new Date(k.previous_secret_expires_at) > new Date() ? " · old secret works until " + esc(new Date(k.previous_secret_expires_at).toLocaleString()) : ""}</span></td>
       <td>${usd(k.monthly_spent_usd)}${budget > 0 ? " / " + usd(budget) : ""}${budget > 0 ? `<div class="bar ${pct >= 100 ? "over" : ""}"><i style="width:${pct}%"></i></div>` : ""}</td>
+      <td>${k.forecast ? usd(k.forecast.projected_month_end_micro_usd / 1e6) + (k.forecast.will_exceed_budget ? " ⚠ over budget" : "") + `<br><span class="muted">${esc(k.forecast.basis.replace("_", " "))} velocity · ${esc(k.forecast.confidence)} confidence${k.forecast.budget_exhaustion_at ? " · budget runs out " + esc(new Date(k.forecast.budget_exhaustion_at).toLocaleDateString()) : ""}</span>` : ""}</td>
       <td>${usd(k.daily_spent_usd)}</td><td>${k.requests_this_month}</td>
       <td>${k.revoked ? "" : `<button class="ghost" data-edit="${esc(k.id)}">Edit</button> <button class="ghost" data-rotate="${esc(k.id)}">Rotate</button> <button class="ghost" data-revoke="${esc(k.id)}">Revoke</button>`}</td></tr>`;
   }).join("");
