@@ -166,6 +166,9 @@ against your provider.
 | `ALERT_WEBHOOK_URL` | — | POST budget-threshold events here |
 | `ALERT_WEBHOOK_SECRET` | — | HMAC-SHA256 sign webhook bodies (`X-Spendgate-Signature: sha256=…`) |
 | `ALERT_THRESHOLDS` | `50,80,100` | Percent-of-budget thresholds that fire an alert |
+| `ANOMALY_ALERT_MULTIPLIER` | `3` | Fire a `spend_anomaly` event when today's spend crosses this multiple of the trailing daily average; `0` disables |
+| `ANOMALY_MIN_USD` | `1` | Minimum spend today (USD) before an anomaly can fire |
+| `ANOMALY_BASELINE_DAYS` | `7` | Trailing UTC days averaged for the anomaly baseline (1–90) |
 
 ## API
 
@@ -214,6 +217,24 @@ crossing, so steady spending past 80% does not re-alert:
  "created_at":"2026-12-29T12:00:00Z"}
 ```
 
+The same webhook also receives spend-anomaly events: one
+`spend_anomaly` event when a key's spend today (UTC) crosses
+`ANOMALY_ALERT_MULTIPLIER` (default 3) times its average daily spend
+over the previous `ANOMALY_BASELINE_DAYS` days (default 7), provided
+today has also reached `ANOMALY_MIN_USD` (default $1, so a key that
+normally spends pennies does not alert on a few cents). It fires
+exactly once per day per key — the baseline only counts previous
+days, so it is fixed within the day — and never for a key with no
+spend in the baseline window (a new key's first day is what budget
+thresholds are for). Set `ANOMALY_ALERT_MULTIPLIER=0` to disable.
+
+```json
+{"id":"evt_…","type":"spend_anomaly","key_id":"key_…","key_name":"ci-evals",
+ "period":"daily","spent_micro_usd":41234567,
+ "period_start":"2026-12-29T00:00:00Z","created_at":"2026-12-29T12:00:00Z",
+ "multiplier":3,"baseline_daily_micro_usd":10000000,"baseline_days":7}
+```
+
 Delivery is asynchronous (bounded queue, 3 retries with backoff, 5s
 timeout) and never blocks or fails a proxied request; a full queue
 drops events with a warning log. Deduplicate on `id` — a retry after a
@@ -238,6 +259,6 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=d
 
 ## Roadmap
 
-Per-key spend anomaly alerts (spend velocity vs trailing average).
+- Per-key budget forecast (projected month-end spend at current velocity).
 
 MIT licensed. Built with AI assistance.

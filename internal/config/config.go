@@ -37,6 +37,14 @@ type Config struct {
 	AlertWebhookURL    string
 	AlertWebhookSecret string
 	AlertThresholds    []int
+	// Spend-anomaly alerts share the alert webhook: one event when a
+	// key's spend today (UTC) crosses AnomalyMultiplier times its
+	// average daily spend over the previous AnomalyBaselineDays days,
+	// provided today also reaches AnomalyMinMicroUSD. A multiplier of
+	// 0 disables anomaly alerts.
+	AnomalyMultiplier   float64
+	AnomalyMinMicroUSD  int64
+	AnomalyBaselineDays int
 	// TrustProxyHeaders makes per-key IP allowlists evaluate the
 	// first X-Forwarded-For entry instead of the TCP peer. Only
 	// enable behind a proxy that sets/overwrites that header;
@@ -63,6 +71,9 @@ func FromEnv() (Config, error) {
 		AlertWebhookURL:     os.Getenv("ALERT_WEBHOOK_URL"),
 		AlertWebhookSecret:  os.Getenv("ALERT_WEBHOOK_SECRET"),
 		AlertThresholds:     []int{50, 80, 100},
+		AnomalyMultiplier:   3,
+		AnomalyMinMicroUSD:  1_000_000, // $1
+		AnomalyBaselineDays: 7,
 	}
 	if v := os.Getenv("PORT"); v != "" {
 		c.Addr = ":" + v
@@ -96,6 +107,27 @@ func FromEnv() (Config, error) {
 			return c, err
 		}
 		c.AlertThresholds = thresholds
+	}
+	if v := os.Getenv("ANOMALY_ALERT_MULTIPLIER"); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || f < 0 || (f > 0 && f <= 1) {
+			return c, fmt.Errorf("ANOMALY_ALERT_MULTIPLIER must be 0 (disabled) or greater than 1")
+		}
+		c.AnomalyMultiplier = f
+	}
+	if v := os.Getenv("ANOMALY_MIN_USD"); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || f < 0 {
+			return c, fmt.Errorf("ANOMALY_MIN_USD must be a non-negative number")
+		}
+		c.AnomalyMinMicroUSD = int64(f*1_000_000 + 0.5)
+	}
+	if v := os.Getenv("ANOMALY_BASELINE_DAYS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 90 {
+			return c, fmt.Errorf("ANOMALY_BASELINE_DAYS must be an integer in 1..90")
+		}
+		c.AnomalyBaselineDays = n
 	}
 	if v := os.Getenv("TRUST_PROXY_HEADERS"); v != "" {
 		if c.TrustProxyHeaders, err = strconv.ParseBool(v); err != nil {
