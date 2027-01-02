@@ -24,8 +24,10 @@ and records every request's cost in a ledger you can inspect.
   (spendgate injects `stream_options.include_usage` unless disabled).
 - Money is integer micro-USD end to end — no float drift.
 - Budget-alert webhooks at configurable spend thresholds (default
-  50/80/100% of daily and monthly budgets), HMAC-signed if you set a
-  secret, delivered async with retries — never blocking a request.
+  50/80/100% of daily and monthly budgets), plus spend-anomaly and
+  budget-forecast events (projected month-end spend crossing the
+  monthly budget), HMAC-signed if you set a secret, delivered async
+  with retries — never blocking a request.
 - Postgres ledger (or in-memory for a quick local try), embedded
   dashboard, Prometheus metrics, structured JSON logs.
 - Usage export for billing reconciliation: `GET /admin/usage/export`
@@ -169,6 +171,7 @@ against your provider.
 | `ANOMALY_ALERT_MULTIPLIER` | `3` | Fire a `spend_anomaly` event when today's spend crosses this multiple of the trailing daily average; `0` disables |
 | `ANOMALY_MIN_USD` | `1` | Minimum spend today (USD) before an anomaly can fire |
 | `ANOMALY_BASELINE_DAYS` | `7` | Trailing UTC days averaged for the anomaly baseline (1–90) |
+| `FORECAST_ALERT_PCT` | `100` | Fire a `budget_forecast` event when projected month-end spend crosses this percent of the monthly budget; `0` disables |
 
 ## API
 
@@ -236,6 +239,27 @@ thresholds are for). Set `ANOMALY_ALERT_MULTIPLIER=0` to disable.
  "multiplier":3,"baseline_daily_micro_usd":10000000,"baseline_days":7}
 ```
 
+The same webhook also receives budget-forecast events: one
+`budget_forecast` event when a key's projected month-end spend (see
+Budget forecast below) crosses `FORECAST_ALERT_PCT` percent of its
+monthly budget — default 100, so you hear about a projected overrun
+while there is still month left to act, not when the budget actually
+runs out. Set it below 100 for earlier warning, above 100 to alert
+only on severe overruns, or `0` to disable. The crossing is computed
+from the ledger (the forecast is recomputed with and without the
+request that triggered the check), so restarts do not re-fire and
+steady spending over the line does not re-alert; if the projection
+later falls back under the line and re-crosses, that fires again.
+
+```json
+{"id":"evt_…","type":"budget_forecast","key_id":"key_…","key_name":"ci-evals",
+ "period":"monthly","threshold_pct":100,"budget_micro_usd":50000000,
+ "spent_micro_usd":21234567,"period_start":"2026-12-01T00:00:00Z",
+ "created_at":"2026-12-16T12:00:00Z","projected_month_end_micro_usd":61234567,
+ "daily_velocity_micro_usd":2500000,"forecast_basis":"trailing_7d",
+ "confidence":"high","budget_exhaustion_at":"2026-12-27T00:00:00Z"}
+```
+
 Delivery is asynchronous (bounded queue, 3 retries with backoff, 5s
 timeout) and never blocks or fails a proxied request; a full queue
 drops events with a warning log. Deduplicate on `id` — a retry after a
@@ -280,7 +304,7 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=d
 
 ## Roadmap
 
-- Forecast alert webhook: one event when a key's projected month-end
-  spend first crosses its monthly budget.
+- Per-key alert overrides: forecast/anomaly settings per key instead
+  of one global configuration.
 
 MIT licensed. Built with AI assistance.

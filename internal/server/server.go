@@ -686,6 +686,7 @@ func (s *Server) record(r *http.Request, key store.Key, model string, u usage,
 	if s.alerter != nil && costMicro > 0 {
 		s.checkBudgetAlerts(ctx, key, costMicro)
 		s.checkAnomalyAlert(ctx, key, costMicro)
+		s.checkForecastAlert(ctx, key, costMicro)
 	}
 }
 
