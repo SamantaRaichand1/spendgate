@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.22.0 — 2027-01-03
+
+Per-key alert webhook URL (roadmap done): `alert_overrides` gains
+`webhook_url`, replacing the global `ALERT_WEBHOOK_URL` as the
+destination for that key's alert events (budget-threshold,
+spend-anomaly and budget-forecast events all go to the key's own
+endpoint instead of the global one, still HMAC-signed with
+`ALERT_WEBHOOK_SECRET` when set; invalid URLs rejected with 400).
+An explicit empty string `""` sends that key's alerts nowhere
+even when a global webhook is configured, and a key with its own
+`webhook_url` receives alerts even when no global webhook is set
+at all. Stored inside the existing JSONB `alert_overrides` column
+(no schema change); `PATCH` replace/clear and bootstrap-preserve
+semantics match the other override fields.
+
 ## v0.21.0 — 2027-01-02
 
 Per-key budget-alert thresholds (roadmap done): `alert_overrides`

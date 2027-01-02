@@ -266,22 +266,31 @@ Budget-threshold, forecast and anomaly settings can be overridden
 per key with `alert_overrides` at key creation or via
 `PATCH /admin/keys/{id}` (the dashboard has a JSON field for it
 too). Each field — `budget_thresholds`, `forecast_alert_pct`,
-`anomaly_multiplier`, `anomaly_min_usd`, `anomaly_baseline_days` —
-replaces the corresponding global setting for that key only;
+`anomaly_multiplier`, `anomaly_min_usd`, `anomaly_baseline_days`,
+`webhook_url` — replaces the corresponding global setting for
+that key only;
 omitted fields inherit the global configuration. `0` disables that
 alert for the key even when it is on globally, and a non-zero value
 enables it for that key even when it is off globally (the
 remaining fields still inherit the global defaults).
 `budget_thresholds` replaces the whole `ALERT_THRESHOLDS` list for
 the key (percents in 1..100, sorted and deduplicated); an explicit
-empty list `[]` disables budget-threshold alerts for that key. For
-example, warn earlier about one key's budget and forecast while
-muting its anomaly alerts:
+empty list `[]` disables budget-threshold alerts for that key.
+`webhook_url` replaces the global `ALERT_WEBHOOK_URL` as the
+destination for that key's events (all three types go to the
+key's own endpoint instead of the global one, still HMAC-signed
+with `ALERT_WEBHOOK_SECRET` when set); an explicit empty string
+`""` sends that key's alerts nowhere, and a key can set its own
+`webhook_url` to receive alerts even when no global webhook is
+configured. For example, warn earlier about one key's budget and
+forecast, mute its anomaly alerts, and route it to its team's
+endpoint:
 
 ```json
 {"name":"ci-evals","monthly_budget_usd":50,
  "alert_overrides":{"budget_thresholds":[25,90],
-  "forecast_alert_pct":80,"anomaly_multiplier":0}}
+  "forecast_alert_pct":80,"anomaly_multiplier":0,
+  "webhook_url":"https://hooks.example.com/ci-evals"}}
 ```
 
 `PATCH` replaces the whole object; `"alert_overrides": {}` (or
@@ -333,7 +342,7 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=d
 
 ## Roadmap
 
-- Per-key alert webhook URL: send one key's alerts to its own
-  endpoint instead of the global `ALERT_WEBHOOK_URL`.
+- Per-key alert webhook secret: sign one key's alerts with its
+  own secret instead of the global `ALERT_WEBHOOK_SECRET`.
 
 MIT licensed. Built with AI assistance.

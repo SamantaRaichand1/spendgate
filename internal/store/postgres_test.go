@@ -42,6 +42,7 @@ func TestPostgresStore(t *testing.T) {
 		AlertOverrides: &AlertOverrides{
 			ForecastAlertPct: intPtr(80), AnomalyMultiplier: floatPtr(0),
 			BudgetThresholds: &[]int{25, 90},
+			WebhookURL:       strPtr("https://example.com/hook"),
 		},
 		CreatedAt: time.Now()}
 	if err := st.CreateKey(ctx, key); err != nil {
@@ -86,7 +87,9 @@ func TestPostgresStore(t *testing.T) {
 	if got.AlertOverrides == nil || got.AlertOverrides.ForecastAlertPct == nil ||
 		*got.AlertOverrides.ForecastAlertPct != 80 ||
 		got.AlertOverrides.BudgetThresholds == nil ||
-		!reflect.DeepEqual(*got.AlertOverrides.BudgetThresholds, []int{25, 90}) {
+		!reflect.DeepEqual(*got.AlertOverrides.BudgetThresholds, []int{25, 90}) ||
+		got.AlertOverrides.WebhookURL == nil ||
+		*got.AlertOverrides.WebhookURL != "https://example.com/hook" {
 		t.Fatalf("alert overrides after bootstrap upsert = %+v, want preserved", got.AlertOverrides)
 	}
 	// GetKey/UpdateKey round-trip: mutable fields change (including
@@ -335,3 +338,5 @@ func TestPostgresStore(t *testing.T) {
 
 func intPtr(v int) *int           { return &v }
 func floatPtr(v float64) *float64 { return &v }
+
+func strPtr(v string) *string { return &v }

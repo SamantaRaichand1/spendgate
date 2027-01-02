@@ -229,6 +229,9 @@ func TestAlertOverridesCreatePatchValidation(t *testing.T) {
 		`{"name":"x","alert_overrides":{"anomaly_baseline_days":91}}`,
 		`{"name":"x","alert_overrides":{"budget_thresholds":[0]}}`,
 		`{"name":"x","alert_overrides":{"budget_thresholds":[101]}}`,
+		`{"name":"x","alert_overrides":{"webhook_url":"ftp://example.com/hook"}}`,
+		`{"name":"x","alert_overrides":{"webhook_url":"not a url"}}`,
+		`{"name":"x","alert_overrides":{"webhook_url":"https:///no-host"}}`,
 	} {
 		if status, body := create(payload); status != 400 ||
 			!strings.Contains(body, "alert_overrides") {
@@ -319,5 +322,63 @@ func TestBudgetThresholdPerKeyOverride(t *testing.T) {
 	}
 	if e := byKey["plain"]; e.ThresholdPct != 50 || e.SpentMicroUSD != 1350 {
 		t.Fatalf("plain event = %+v, want global threshold 50", e)
+	}
+}
+
+// A key with alert_overrides.webhook_url sends its alerts to its
+// own endpoint instead of the global ALERT_WEBHOOK_URL; a key with
+// webhook_url "" sends nowhere; a plain key still uses the global
+// endpoint. Budget threshold 1% of a $0.01 monthly budget crosses
+// on the first 450-micro-USD request.
+func TestPerKeyWebhookURLRouting(t *testing.T) {
+	globalHook, waitGlobal := collectEvents(t)
+	defer globalHook.Close()
+	ownHook, waitOwn := collectEvents(t)
+	defer ownHook.Close()
+	srv := alertOverrideServer(t, config.Config{
+		AlertWebhookURL: globalHook.URL, AlertThresholds: []int{50, 80, 100},
+		ForecastAlertPct: 0,
+	}, store.NewMemory())
+
+	own, _ := createKey(t, srv.URL,
+		`{"name":"own","monthly_budget_usd":0.01,"alert_overrides":{"budget_thresholds":[1],"webhook_url":"`+ownHook.URL+`"}}`)
+	muted, _ := createKey(t, srv.URL,
+		`{"name":"muted","monthly_budget_usd":0.01,"alert_overrides":{"budget_thresholds":[1],"webhook_url":""}}`)
+	plain, _ := createKey(t, srv.URL,
+		`{"name":"plain","monthly_budget_usd":0.01,"alert_overrides":{"budget_thresholds":[1]}}`)
+	for _, secret := range []string{own, muted, plain} {
+		if status, body := chat(t, srv.URL, secret, chatBody); status != 200 {
+			t.Fatalf("chat: %d %s", status, body)
+		}
+	}
+	ownEvents := waitOwn(1)
+	if len(ownEvents) != 1 || ownEvents[0].KeyName != "own" ||
+		ownEvents[0].Type != "budget_threshold" {
+		t.Fatalf("own webhook events = %+v, want 1 budget_threshold for own", ownEvents)
+	}
+	globalEvents := waitGlobal(1)
+	if len(globalEvents) != 1 || globalEvents[0].KeyName != "plain" {
+		t.Fatalf("global webhook events = %+v, want only plain (own rerouted, muted silent)", globalEvents)
+	}
+}
+
+// Per-key webhook_url works with no global ALERT_WEBHOOK_URL at
+// all: the key's own endpoint is the only destination.
+func TestPerKeyWebhookURLWithoutGlobal(t *testing.T) {
+	ownHook, waitOwn := collectEvents(t)
+	defer ownHook.Close()
+	srv := alertOverrideServer(t, config.Config{
+		AlertThresholds: []int{50, 80, 100}, ForecastAlertPct: 0,
+	}, store.NewMemory())
+
+	own, _ := createKey(t, srv.URL,
+		`{"name":"own","monthly_budget_usd":0.01,"alert_overrides":{"budget_thresholds":[1],"webhook_url":"`+ownHook.URL+`"}}`)
+	if status, body := chat(t, srv.URL, own, chatBody); status != 200 {
+		t.Fatalf("chat: %d %s", status, body)
+	}
+	events := waitOwn(1)
+	if len(events) != 1 || events[0].KeyName != "own" ||
+		events[0].Type != "budget_threshold" {
+		t.Fatalf("events = %+v, want 1 budget_threshold for own", events)
 	}
 }

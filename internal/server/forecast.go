@@ -168,7 +168,8 @@ func (s *Server) checkForecastAlert(ctx context.Context, key store.Key, costMicr
 	// Effective threshold: the key's alert override wins over the
 	// global FORECAST_ALERT_PCT, including 0 (disabled for this
 	// key) or a value that enables the alert for this key alone.
-	thresholdPct := s.alertSettingsFor(key).forecastAlertPct
+	settings := s.alertSettingsFor(key)
+	thresholdPct := settings.forecastAlertPct
 	if thresholdPct <= 0 || key.MonthlyBudgetMicro <= 0 {
 		return
 	}
@@ -192,7 +193,7 @@ func (s *Server) checkForecastAlert(ctx context.Context, key store.Key, costMicr
 		before.ProjectedMonthEndMicroUSD, after.ProjectedMonthEndMicroUSD) {
 		return
 	}
-	s.alerter.Enqueue(alerts.Event{
+	s.alerter.EnqueueTo(settings.webhookURL, alerts.Event{
 		ID: store.NewID("evt_"), Type: "budget_forecast",
 		KeyID: key.ID, KeyName: key.Name, Period: "monthly",
 		ThresholdPct: thresholdPct, BudgetMicroUSD: key.MonthlyBudgetMicro,

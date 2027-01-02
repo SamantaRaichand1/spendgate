@@ -3,7 +3,9 @@ package store
 import (
 	"errors"
 	"math"
+	"net/url"
 	"sort"
+	"strings"
 )
 
 // AlertOverrides replaces individual global alert settings for one
@@ -43,6 +45,17 @@ type AlertOverrides struct {
 	// percent must be in 1..100, mirroring ALERT_THRESHOLDS;
 	// duplicates are dropped and the list is sorted.
 	BudgetThresholds *[]int `json:"budget_thresholds,omitempty"`
+	// WebhookURL replaces the global ALERT_WEBHOOK_URL as the
+	// destination for this key's alert events (all three types):
+	// the key's alerts go to its own endpoint instead of the
+	// global one, still HMAC-signed with ALERT_WEBHOOK_SECRET
+	// when that is set. A pointer so an explicit empty string
+	// (send this key's alerts nowhere, even when a global webhook
+	// is configured) is distinct from unset (inherit the global
+	// URL). Conversely, a key can receive alerts at its own URL
+	// even when no global webhook is configured. Must be an
+	// http(s) URL when non-empty.
+	WebhookURL *string `json:"webhook_url,omitempty"`
 }
 
 // NormalizeAlertOverrides validates overrides and collapses an
@@ -87,9 +100,20 @@ func NormalizeAlertOverrides(o *AlertOverrides) (*AlertOverrides, error) {
 		sort.Ints(thresholds)
 		o.BudgetThresholds = &thresholds
 	}
+	if o.WebhookURL != nil {
+		trimmed := strings.TrimSpace(*o.WebhookURL)
+		if trimmed != "" {
+			u, err := url.Parse(trimmed)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+				u.Host == "" || len(trimmed) > 2048 {
+				return nil, errors.New("alert_overrides.webhook_url must be an http(s) URL (empty string disables alerts for the key)")
+			}
+		}
+		o.WebhookURL = &trimmed
+	}
 	if o.ForecastAlertPct == nil && o.AnomalyMultiplier == nil &&
 		o.AnomalyMinUSD == nil && o.AnomalyBaselineDays == nil &&
-		o.BudgetThresholds == nil {
+		o.BudgetThresholds == nil && o.WebhookURL == nil {
 		return nil, nil
 	}
 	return o, nil
