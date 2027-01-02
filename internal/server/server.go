@@ -730,12 +730,17 @@ func (s *Server) checkBudgetAlerts(ctx context.Context, key store.Key, costMicro
 // first day is covered by budget thresholds, not velocity). Caller
 // holds alertMu, so the crossing fires exactly once per day.
 func (s *Server) checkAnomalyAlert(ctx context.Context, key store.Key, costMicro int64) {
-	if s.cfg.AnomalyMultiplier <= 1 || s.cfg.AnomalyBaselineDays < 1 {
+	// Effective settings: the key's alert overrides win over the
+	// global ANOMALY_* config field by field, including a
+	// multiplier of 0 (disabled for this key) or one that enables
+	// the alert for this key alone.
+	settings := s.alertSettingsFor(key)
+	if settings.anomalyMultiplier <= 1 || settings.anomalyBaselineDays < 1 {
 		return
 	}
 	now := s.now()
 	today := dayStart(now)
-	windowStart := today.AddDate(0, 0, -s.cfg.AnomalyBaselineDays)
+	windowStart := today.AddDate(0, 0, -settings.anomalyBaselineDays)
 	window, err := s.store.UsageForKey(ctx, key.ID, windowStart)
 	if err != nil {
 		s.log.Error("anomaly alert totals", "err", err, "key", key.Name)
@@ -747,18 +752,18 @@ func (s *Server) checkAnomalyAlert(ctx context.Context, key store.Key, costMicro
 		return
 	}
 	after := todayTotals.CostMicro
-	baselineDaily := (window.CostMicro - after) / int64(s.cfg.AnomalyBaselineDays)
-	if !alerts.AnomalyCrossed(baselineDaily, s.cfg.AnomalyMultiplier,
-		s.cfg.AnomalyMinMicroUSD, after-costMicro, after) {
+	baselineDaily := (window.CostMicro - after) / int64(settings.anomalyBaselineDays)
+	if !alerts.AnomalyCrossed(baselineDaily, settings.anomalyMultiplier,
+		settings.anomalyMinMicroUSD, after-costMicro, after) {
 		return
 	}
 	s.alerter.Enqueue(alerts.Event{
 		ID: store.NewID("evt_"), Type: "spend_anomaly",
 		KeyID: key.ID, KeyName: key.Name, Period: "daily",
 		SpentMicroUSD: after, PeriodStart: today, CreatedAt: now,
-		Multiplier:            s.cfg.AnomalyMultiplier,
+		Multiplier:            settings.anomalyMultiplier,
 		BaselineDailyMicroUSD: baselineDaily,
-		BaselineDays:          s.cfg.AnomalyBaselineDays,
+		BaselineDays:          settings.anomalyBaselineDays,
 	})
 }
 
@@ -799,6 +804,11 @@ type createKeyRequest struct {
 	// PriceOverrides optionally replaces global model prices for
 	// this key: {"model": {"input_per_1m": x, "output_per_1m": y}}.
 	PriceOverrides map[string]pricing.ModelPrice `json:"price_overrides"`
+	// AlertOverrides optionally replaces individual global
+	// forecast/anomaly alert settings for this key; omitted fields
+	// inherit the global configuration, 0 disables that alert for
+	// this key. See store.AlertOverrides.
+	AlertOverrides *store.AlertOverrides `json:"alert_overrides"`
 }
 
 func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
@@ -816,6 +826,11 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	priceOverrides, err := pricing.NormalizeOverrides(req.PriceOverrides)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	alertOverrides, err := store.NormalizeAlertOverrides(req.AlertOverrides)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
@@ -840,7 +855,8 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		DailyTokenBudget: req.DailyTokenBudget, MonthlyTokenBudget: req.MonthlyTokenBudget,
 		AllowedModels: req.AllowedModels, AllowedIPs: allowedIPs,
 		ExpiresAt: req.ExpiresAt, PriceOverrides: priceOverrides,
-		CreatedAt: s.now(),
+		AlertOverrides: alertOverrides,
+		CreatedAt:      s.now(),
 	}
 	if err := s.store.CreateKey(r.Context(), key); err != nil {
 		s.log.Error("create key", "err", err)

@@ -27,7 +27,9 @@ and records every request's cost in a ledger you can inspect.
   50/80/100% of daily and monthly budgets), plus spend-anomaly and
   budget-forecast events (projected month-end spend crossing the
   monthly budget), HMAC-signed if you set a secret, delivered async
-  with retries — never blocking a request.
+  with retries — never blocking a request. Forecast/anomaly settings
+  can be overridden per key (earlier warning for one key, silence
+  for another).
 - Postgres ledger (or in-memory for a quick local try), embedded
   dashboard, Prometheus metrics, structured JSON logs.
 - Usage export for billing reconciliation: `GET /admin/usage/export`
@@ -260,6 +262,28 @@ later falls back under the line and re-crosses, that fires again.
  "confidence":"high","budget_exhaustion_at":"2026-12-27T00:00:00Z"}
 ```
 
+Forecast and anomaly settings can be overridden per key with
+`alert_overrides` at key creation or via `PATCH /admin/keys/{id}`
+(the dashboard has a JSON field for it too). Each field —
+`forecast_alert_pct`, `anomaly_multiplier`, `anomaly_min_usd`,
+`anomaly_baseline_days` — replaces the corresponding global setting
+for that key only; omitted fields inherit the global configuration.
+`0` disables that alert for the key even when it is on globally,
+and a non-zero value enables it for that key even when it is off
+globally (the remaining fields still inherit the global defaults).
+For example, warn earlier about one key's forecast while muting its
+anomaly alerts:
+
+```json
+{"name":"ci-evals","monthly_budget_usd":50,
+ "alert_overrides":{"forecast_alert_pct":80,"anomaly_multiplier":0}}
+```
+
+`PATCH` replaces the whole object; `"alert_overrides": {}` (or
+`null`) clears it back to the global settings. Bootstrap
+`SPENDGATE_KEYS` keys keep overrides set via the admin API across
+restarts.
+
 Delivery is asynchronous (bounded queue, 3 retries with backoff, 5s
 timeout) and never blocks or fails a proxied request; a full queue
 drops events with a warning log. Deduplicate on `id` — a retry after a
@@ -304,7 +328,7 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=d
 
 ## Roadmap
 
-- Per-key alert overrides: forecast/anomaly settings per key instead
-  of one global configuration.
+- Per-key budget-alert thresholds: threshold percents per key, like
+  the forecast/anomaly overrides.
 
 MIT licensed. Built with AI assistance.

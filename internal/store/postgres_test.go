@@ -39,7 +39,10 @@ func TestPostgresStore(t *testing.T) {
 		AllowedIPs:     []string{"203.0.113.0/24"},
 		ExpiresAt:      &expiry,
 		PriceOverrides: map[string]pricing.ModelPrice{"gpt-4o-mini": {InputPer1M: 0.1, OutputPer1M: 0.4}},
-		CreatedAt:      time.Now()}
+		AlertOverrides: &AlertOverrides{
+			ForecastAlertPct: intPtr(80), AnomalyMultiplier: floatPtr(0),
+		},
+		CreatedAt: time.Now()}
 	if err := st.CreateKey(ctx, key); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +52,8 @@ func TestPostgresStore(t *testing.T) {
 		got.MonthlyTokenBudget != 100_000 || len(got.AllowedIPs) != 1 ||
 		got.AllowedIPs[0] != "203.0.113.0/24" ||
 		got.ExpiresAt == nil || !got.ExpiresAt.Equal(expiry) ||
-		!reflect.DeepEqual(got.PriceOverrides, key.PriceOverrides) {
+		!reflect.DeepEqual(got.PriceOverrides, key.PriceOverrides) ||
+		!reflect.DeepEqual(got.AlertOverrides, key.AlertOverrides) {
 		t.Fatalf("get key: %+v %v", got, err)
 	}
 	// Upsert updates budget without changing identity, and a
@@ -58,6 +62,7 @@ func TestPostgresStore(t *testing.T) {
 	key.ID = NewID("key_")
 	key.ExpiresAt = nil
 	key.PriceOverrides = nil
+	key.AlertOverrides = nil
 	key.DailyTokenBudget = 0
 	key.MonthlyTokenBudget = 0
 	if err := st.UpsertKeyByHash(ctx, key); err != nil {
@@ -77,6 +82,10 @@ func TestPostgresStore(t *testing.T) {
 	if got.PriceOverrides["gpt-4o-mini"].InputPer1M != 0.1 {
 		t.Fatalf("price overrides after bootstrap upsert = %v, want preserved", got.PriceOverrides)
 	}
+	if got.AlertOverrides == nil || got.AlertOverrides.ForecastAlertPct == nil ||
+		*got.AlertOverrides.ForecastAlertPct != 80 {
+		t.Fatalf("alert overrides after bootstrap upsert = %+v, want preserved", got.AlertOverrides)
+	}
 	// GetKey/UpdateKey round-trip: mutable fields change (including
 	// clearing expiry and overrides), identity fields do not.
 	byID, err := st.GetKey(ctx, got.ID)
@@ -87,6 +96,7 @@ func TestPostgresStore(t *testing.T) {
 	byID.MonthlyBudgetMicro = 30_000_000
 	byID.ExpiresAt = nil
 	byID.PriceOverrides = nil
+	byID.AlertOverrides = nil
 	byID.AllowedModels = nil
 	byID.Hash = "must-not-stick"
 	byID.Revoked = true // must not stick either
@@ -96,6 +106,7 @@ func TestPostgresStore(t *testing.T) {
 	}
 	if updated.Name != "pg-test-renamed" || updated.MonthlyBudgetMicro != 30_000_000 ||
 		updated.ExpiresAt != nil || updated.PriceOverrides != nil ||
+		updated.AlertOverrides != nil ||
 		len(updated.AllowedModels) != 0 || updated.Hash != key.Hash || updated.Revoked {
 		t.Fatalf("updated key = %+v", updated)
 	}
@@ -318,3 +329,6 @@ func TestPostgresStore(t *testing.T) {
 		t.Fatalf("rotate revoked: err=%v, want ErrRevoked", err)
 	}
 }
+
+func intPtr(v int) *int           { return &v }
+func floatPtr(v float64) *float64 { return &v }

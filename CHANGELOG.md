@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.20.0 — 2027-01-02
+
+Per-key alert overrides (roadmap done): forecast/anomaly alert
+settings can now be set per key with `alert_overrides` on key
+creation or `PATCH /admin/keys/{id}` (dashboard JSON field in both
+forms, badge on the key list). Fields `forecast_alert_pct`,
+`anomaly_multiplier`, `anomaly_min_usd` and
+`anomaly_baseline_days` replace the global `FORECAST_ALERT_PCT` /
+`ANOMALY_*` settings field by field; omitted fields inherit the
+global configuration. `0` disables that alert for the key even
+when enabled globally, and a non-zero value enables it for that key
+even when disabled globally. `PATCH` replaces the whole object,
+`{}`/`null` clears it; bootstrap `SPENDGATE_KEYS` upserts preserve
+admin-set overrides. Stored as a JSONB `alert_overrides` column
+(idempotent ALTER) or in the memory store.
+
 ## v0.19.0 — 2027-01-02
 
 Forecast alert webhook (roadmap done): the alert webhook now also
